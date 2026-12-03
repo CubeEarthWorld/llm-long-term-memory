@@ -1,62 +1,36 @@
-//! ENGRAM v2.2 — a trace-based long-term memory for LLM applications (see `SPEC.md`).
+//! **ENGRAM v2.3** (`llm-long-term-memory`): formally verified, O(1) cold-open, dual-process
+//! Int8 hybrid long-term memory engine for LLMs.
 //!
-//! The engine ([`Engram`]) keeps no copy of the memory. It talks to injected seams: a
-//! [`Storage`] (persistence, ordered views and similarity search — the bundled
-//! [`Store`], or any database / vector index), an [`Embedder`] (text → vectors)
-//! and — for [`Engram::dream`] only — an [`Adjudicator`] backed by any LLM. Everything
-//! else is arithmetic over the forgetting curve and embedding geometry.
-//!
-//! ```
-//! use engram::{Config, Engram, Remembered, Store};
-//! # use engram::Embedder;
-//! # struct Hash;
-//! # impl Embedder for Hash {
-//! #     fn model_id(&self) -> &str { "hash" }
-//! #     fn dimension(&self) -> usize { 2 }
-//! #     fn embed_documents(&mut self, t: &[&str]) -> engram::Result<Vec<Vec<f32>>> {
-//! #         Ok(t.iter().map(|s| vec![s.len() as f32, 1.0]).collect())
-//! #     }
-//! #     fn embed_queries(&mut self, t: &[&str]) -> engram::Result<Vec<Vec<f32>>> { self.embed_documents(t) }
-//! # }
-//! let mut memory = Engram::open(Box::new(Store::in_memory()?), Box::new(Hash), Config::default(), "UTC")?;
-//! let Remembered::Inserted { trace, .. } = memory.remember("the user lives in Kyoto", 1.0, "")? else { panic!() };
-//! assert_eq!(memory.memory(&trace.id)?.unwrap().text, "the user lives in Kyoto");
-//! # Ok::<(), engram::Error>(())
-//! ```
+//! - **Dual-Process Encoding**: zero-LLM unconscious stream capture (`observe`) + conscious save (`remember_explicit`).
+//! - **4-Perspective Source Monitoring**: `User` / `Assistant` / `Thought` / `Affect` with presets
+//!   (`Config::factual()`, `Config::companion()`, `Config::default()`) and anti-autophagy guards.
+//! - **Human Finite Decay**: ALL memory kinds obey `R(t) = 2^(-max(0, dt)/S) -> 0`; conscious and
+//!   invariant memories start stronger and resist premature eviction, yet naturally fade and can be evicted.
+//! - **Contrastive ACT-R Hybrid Retrieval**: Query-Adaptive Contrastive Int8 Split-SoA + Cauchy-Schwarz
+//!   exact pruning + zero-String BM25 + 1-hop Entity Graph + Conflict-Freshness Dominance.
+//! - **O(1) Cold-Open Persistence** (feature `store`, pure stdlib): Sectioned `ENG3` snapshot with
+//!   pre-built Flat CSR indexes, lazy Cold Tail & Cold Arena seeks, and append-only CRC32 WAL (`ENW3`).
+//! - **WASM & Bring-Your-Own-DB Ready**: compile with `default-features = false` (sole dependency: `serde_json`).
 
-mod config;
-mod dream;
-mod embed;
-mod engine;
-mod guard;
-mod id;
-mod json;
-mod storage;
+pub mod dream;
+pub mod engine;
+pub mod index;
+pub mod quant;
 #[cfg(feature = "store")]
-mod store;
-mod text;
-mod time;
-mod trace;
-mod vector;
+pub mod store;
+pub mod time;
 
-pub use config::Config;
-pub use dream::{Adjudicator, DreamDecision, DreamMember, DreamRequest, DREAM_SYSTEM_PROMPT};
-pub use embed::Embedder;
-pub use engine::{DreamAction, DreamReport, EngineState, Engram, Recall, Recalled, Remembered, Stats};
-pub use id::IdGen;
-#[cfg(feature = "random-ids")]
-pub use id::ulid_ids;
-pub use json::relaxed_json;
-pub use storage::{Hit, Storage, View, Write};
+pub use dream::{DREAM_SYSTEM_PROMPT, DreamAction, DreamDecision, DreamMember, DreamRequest};
+pub use engine::{
+    Config, ConsolidationReport, DAY, DEFAULT_THOUGHT_CAP, DefaultPolicy, EncodingMode, Engram,
+    MemoryKind, MemoryPolicy, ObserveOutcome, Perspective, Recall, Recalled, Stats, Trace, YEAR,
+    can_supersede, clean_text, default_is_update, default_salience, epistemic_rank, hash_ns_text,
+    log_strength, normalize_ns, retrievability_finite,
+};
+pub use index::{FlatCsrIndex, HybridIndex, extract_entities, fnv1a_64, tokenize_hashes};
+pub use quant::{FlatInt8Slab, MAX_VEC_DIM, QuantVec, choose_head_dim, dot_i8_i32, norm_i8};
 #[cfg(feature = "store")]
-pub use store::Store;
-pub use text::cues;
-pub use time::{fmt_local, system_clock, Clock, ManualClock};
-pub use trace::Trace;
-pub use vector::{dot as vector_dot, normalized as vector_normalized};
-
-/// Errors from a store, an embedder or an adjudicator: any error type, boxed.
-pub type Error = Box<dyn std::error::Error + Send + Sync>;
-
-/// `Result` with the crate's boxed [`Error`].
-pub type Result<T> = std::result::Result<T, Error>;
+pub use store::EngramStore;
+pub use time::{fmt_local, format_utc_offset, parse_utc_offset_secs};
+#[cfg(not(target_arch = "wasm32"))]
+pub use time::system_now;

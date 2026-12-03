@@ -1,1333 +1,1763 @@
-//! The ENGRAM v2.2 engine (SPEC §3–§5): traces with a forgetting curve, the wake-phase
-//! verbs remember / recall / cite / forget, and the sleep-phase dream.
-//!
-//! The engine holds no copy of the memory. Every question goes to the [`Storage`] — a
-//! trace by id or text, an ordered view, a similarity search — so opening costs
-//! nothing and no operation touches more than the traces it is about.
+//! Core ENGRAM v2.3 memory engine:
+//! - Dual-process encoding: zero-LLM unconscious `observe()` + conscious `remember_explicit()`.
+//! - 4-perspective source monitoring (`User` / `Assistant` / `Thought` / `Affect`) with presets &
+//!   Why3-verified `EpistemicHierarchy` + `GroundedPromotion` (anti-autophagy).
+//! - Human finite decay for ALL memory kinds (`R(t) = 2^(-max(0, dt)/S) -> 0`, NO immortal floor):
+//!   conscious/invariant traces start far stronger and resist premature eviction, yet naturally fade
+//!   under prolonged disuse and can be evicted when capacity is truly exhausted.
+//! - Query-Adaptive Contrastive Activation + Zero-String BM25 + 1-hop Entity Graph + Gentle ACT-R
+//!   (`0.88 + 0.12*R`) + Conflict-Freshness Dominance.
+//! - Phase 1 (labile update) + Phase 2 (dense topic/schedule fragment) `dream()` with confabulation
+//!   guard & exact `undo()`/`undo_all()`.
 
-use crate::dream::{Adjudicator, DreamDecision, DreamMember, DreamRequest};
-use crate::guard::Guarded;
-use crate::id::IdGen;
-#[cfg(feature = "random-ids")]
-use crate::id::ulid_ids;
-use crate::storage::{Hit, Storage, View, Write};
-use crate::text::{clean_text, cues, valid_id};
-use crate::time::{clean_tz, fmt_local, tz_field, Clock};
-#[cfg(feature = "random-ids")]
-use crate::time::system_clock;
-use crate::vector::{dot, normalized};
-use crate::{Config, Embedder, Result, Trace};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::dream::{DreamAction, DreamDecision, DreamMember, DreamRequest};
+use crate::index::{HybridIndex, extract_entities, fnv1a_64};
+use crate::quant::{FlatInt8Slab, QuantVec};
+use crate::time::fmt_local;
+use std::collections::{HashMap, HashSet};
 
-/// Seeds examined per LLM call.
-const SEEDS_PER_BUDGET: usize = 8;
-/// Traces re-embedded per embedder call.
-const REINDEX_BATCH: usize = 64;
-/// Rows read per stability band beyond those needed, in the first window of an eviction
-/// (the window then grows while a weaker row could still lie beyond it).
-const BAND_DEPTH: usize = 8;
-/// Most rows read from one stability band to prove which trace is the weakest.
-const BAND_CAP: usize = 128;
-/// `log2 strength` at or below which a trace is dead (strength ≤ 2⁻⁶⁴ s): which
-/// of two dead traces goes first no longer matters.
-const DEAD: f64 = -64.0;
-/// Unusable rows read past before a read of an ordered view gives up widening.
-const JUNK_READ: usize = 1024;
-/// Most rows one similarity search asks a store for while widening past unusable ones.
-const NEAR_REACH_MAX: usize = 1 << 20;
-/// Labile rows read per page of the dream queue.
-const SEED_PAGE: usize = 64;
-/// How far from unit length a stored vector may be (‖v‖² − 1) before it is not trusted:
-/// room for a store that quantises its vectors, none for a rescaled or zero one.
-const VECTOR_DRIFT: f64 = 0.05;
-/// Traces with one text read to find a usable one before a write counts as new.
-const TEXT_PROBE: usize = 8;
-/// Longest stored timezone field (`'IANA name;+HH:MM'`).
-const TZ_MAX: usize = 64;
+pub const DAY: f64 = 86_400.0;
+pub const YEAR: f64 = 365.0 * DAY;
+pub const DEFAULT_THOUGHT_CAP: f64 = 7.0 * DAY;
 
-/// What [`Engram::remember`] did.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Remembered {
-    /// A new trace. `cosine` is how strongly its cue reactivated the nearest older
-    /// trace (0 when none did); `evicted` is the last trace forgotten to make room —
-    /// `trace` itself when it was the weakest (then it is not stored).
-    Inserted { trace: Trace, cosine: f64, evicted: Option<Trace> },
-    /// The exact text was already stored: rehearsed instead (full activation).
-    Reinforced(Trace),
-    /// The text was empty after cleaning.
-    Rejected,
-    /// The daily write limit was reached; `text` is the cleaned text.
-    RateLimited { text: String },
+/// Memory kind determines initial stability multiplier and eviction resilience.
+/// Unlike older rigid designs, ALL kinds obey finite human decay `R(t) = 2^(-dt/S) -> 0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum MemoryKind {
+    /// Everyday episode/event: decays naturally.
+    Episodic = 0,
+    /// Consolidated / semantic knowledge: decays slowly.
+    Semantic = 1,
+    /// Core rule / allergy / critical constraint: starts with very high stability (90d half-life)
+    /// and strong eviction resilience, yet still decays naturally under multi-year total disuse.
+    Invariant = 2,
 }
 
-/// One injected trace (as it was before the exposure update).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Recalled {
-    pub trace: Trace,
-    pub score: f64,
-    pub cosine: f64,
-    pub retrievability: f64,
-}
+impl MemoryKind {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Semantic,
+            2 => Self::Invariant,
+            _ => Self::Episodic,
+        }
+    }
 
-/// The outcome of a recall: the pack to inject and what is in it.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Recall {
-    /// `[unix tz] text　《id:…》` lines, at most `budget_chars` (the first always fits).
-    pub pack_text: String,
-    pub recalled: Vec<Recalled>,
-}
-
-/// A dream verdict as applied.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DreamAction {
-    Keep,
-    Replace,
-    /// The adjudicator (or the gist embedding) failed: the seed stays labile.
-    Error,
-}
-
-impl DreamAction {
-    /// `"keep"`, `"replace"` or `"error"`.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Keep => "keep",
-            Self::Replace => "replace",
-            Self::Error => "error",
+            Self::Episodic => "episodic",
+            Self::Semantic => "semantic",
+            Self::Invariant => "invariant",
         }
     }
 }
 
-/// One adjudicated cluster — also its undo record ([`Engram::undo`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct DreamReport {
-    pub action: DreamAction,
-    /// The cluster as the adjudicator saw it, seed first.
-    pub before: Vec<DreamMember>,
-    /// The traces a replace removed (the seed and the named candidates), as they were.
-    pub absorbed: Vec<Trace>,
-    /// The gists a replace inserted.
-    pub after: Vec<Trace>,
-    pub error: Option<String>,
+/// Cognitive source perspective (prevents source-monitoring confusion / self-hallucination).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Perspective {
+    /// Internal AI reasoning, hypotheses, open questions.
+    Thought = 0,
+    /// Emotional / affective / relational state.
+    Affect = 1,
+    /// What the AI said, explained, recommended, or promised.
+    Assistant = 2,
+    /// What the user stated, decided, or experienced.
+    User = 3,
 }
 
-/// Counts for dashboards.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Stats {
-    pub records: usize,
-    pub labile: usize,
-}
-
-/// One cluster's report, and whether it failed because the store refused the write.
-struct Adjudicated {
-    report: DreamReport,
-    stored_error: bool,
-}
-
-/// One stability band's rows as read for eviction, ranked, and how far they got.
-struct Window {
-    rows: Vec<(f64, Trace)>,
-    /// Rows asked for, whether the band held at least that many, and the time since the
-    /// last row read was recalled.
-    limit: usize,
-    more: bool,
-    last_dt: f64,
-}
-
-/// A trace with its recall score, best cue cosine and retrievability.
-type Scored = (Trace, f64, f64, f64);
-
-/// What one recall cue left behind for [`Engram::cite`].
-#[derive(Clone, Copy, Debug)]
-struct Exposure {
-    cosine: f64,
-    retrievability: f64,
-}
-
-/// Bounded session state, independent of stored traces. An asynchronous storage host
-/// can checkpoint before an operation and publish its new state only after commit.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct EngineState {
-    pub write_times: Vec<f64>,
-    pub exposures: Vec<(String, f64, f64)>,
-    pub dream_cursor: String,
-    pub scrub_cursor: String,
-}
-
-/// A long-term memory (ENGRAM v2.2) over a [`Storage`]. Its own state is bounded: the
-/// parameters, the last day's write times and the last recall's exposures.
-pub struct Engram {
-    cfg: Config,
-    store: Box<dyn Storage>,
-    embedder: Box<dyn Embedder>,
-    clock: Clock,
-    ids: IdGen,
-    timezone: String,
-    write_times: Vec<f64>,
-    exposures: HashMap<String, Exposure>,
-    /// The id of the last seed a dream examined: the next dream continues after it and
-    /// wraps around, so the labile queue is served as a cycle. A seed that cannot be
-    /// settled (the verdict failed, the cue could not be embedded) is met again only
-    /// after the others, and never blocks the ones behind it — however many there are.
-    cursor: String,
-    /// Where the scrub in [`Engram::reindex`] resumes: the last row it checked.
-    scrub: String,
-}
-
-impl Engram {
-    /// An engine over `store` (any [`Storage`]; [`crate::Store`] is bundled) on the wall clock. Nothing is loaded.
-    #[cfg(feature = "random-ids")]
-    pub fn open(store: Box<dyn Storage>, embedder: Box<dyn Embedder>, cfg: Config, timezone: &str) -> Result<Self> {
-        Self::with_clock(store, embedder, cfg, timezone, system_clock())
+impl Perspective {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Thought,
+            1 => Self::Affect,
+            2 => Self::Assistant,
+            _ => Self::User,
+        }
     }
 
-    /// [`Engram::open`] with an injected clock.
-    #[cfg(feature = "random-ids")]
-    pub fn with_clock(store: Box<dyn Storage>, embedder: Box<dyn Embedder>, cfg: Config, timezone: &str, clock: Clock) -> Result<Self> {
-        Self::with_clock_and_ids(store, embedder, cfg, timezone, clock, ulid_ids())
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Thought => "thought",
+            Self::Affect => "affect",
+            Self::Assistant => "said",
+            Self::User => "user",
+        }
+    }
+}
+
+/// Dual-process encoding mode (unconscious stream capture vs conscious explicit save).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum EncodingMode {
+    Implicit = 0,
+    Explicit = 1,
+}
+
+impl EncodingMode {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Explicit,
+            _ => Self::Implicit,
+        }
+    }
+}
+
+/// Why3 `EpistemicHierarchy` trust rank (`0..=5`).
+#[inline]
+pub fn epistemic_rank(p: Perspective, mode: EncodingMode, kind: MemoryKind) -> u8 {
+    if kind == MemoryKind::Invariant {
+        return 5;
+    }
+    if mode == EncodingMode::Explicit {
+        return 4;
+    }
+    match p {
+        Perspective::Thought => 0,
+        Perspective::Affect => 1,
+        Perspective::Assistant => 2,
+        Perspective::User => 3,
+    }
+}
+
+/// Lower rank never auto-supersedes higher rank; `Thought`/`Affect` never auto-supersede.
+#[inline]
+pub fn can_supersede(new_rank: u8, old_rank: u8) -> bool {
+    new_rank >= old_rank && new_rank >= 2
+}
+
+/// Pluggable domain policy for unconscious salience, update detection, and perspective gating.
+pub trait MemoryPolicy: Send + Sync {
+    fn accept_perspective(&self, _perspective: Perspective) -> bool {
+        true
     }
 
-    /// Uses the host's clock and ID generator without a platform RNG dependency.
-    pub fn with_clock_and_ids(store: Box<dyn Storage>, embedder: Box<dyn Embedder>, cfg: Config, timezone: &str, clock: Clock, ids: IdGen) -> Result<Self> {
+    fn salience(&self, text: &str, perspective: Perspective, entities: &[String]) -> f64 {
+        default_salience(text, perspective, entities)
+    }
+
+    fn is_update(&self, text: &str) -> bool {
+        default_is_update(text)
+    }
+}
+
+/// Built-in zero-dependency Japanese + English heuristic policy.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DefaultPolicy;
+
+impl MemoryPolicy for DefaultPolicy {}
+
+/// Configuration for ENGRAM v2.3 (validated against all Why3 preconditions).
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub capacity: usize,
+    /// Soft cap on unconscious (`Implicit`) traces before implicit-tier eviction triggers.
+    pub implicit_cap: usize,
+    pub initial_stability: f64,
+    pub spacing_gain: f64,
+    pub max_stability: f64,
+    /// Stability cap for `Thought` / `Affect` traces (Why3 `GroundedPromotion`, default 7 days).
+    pub thought_affect_max_stability: f64,
+    pub grace_period: f64,
+    /// Retrievability threshold below which ANY trace (including conscious/invariant) naturally vanishes
+    /// during `prune_decayed()` / compaction (`0.0` disables natural auto-prune; default `1e-4` ≈ 13.3 half-lives).
+    pub forget_below_r: f64,
+    /// Retrievability threshold below which conscious/invariant traces lose eviction shielding against
+    /// incoming writes when capacity is full (default `0.05` ≈ 4.3 half-lives of disuse).
+    pub explicit_decay_evict_r: f64,
+    pub cosine_floor: f64,
+    pub alpha: f64,
+    pub w_dense: f64,
+    pub w_lexical: f64,
+    pub w_graph: f64,
+    pub cross_ns_weight: f64,
+    pub theta_supersede: f64,
+    pub theta_supersede_entity: f64,
+    pub conflict_damp: f64,
+    pub gate_dup_cos: f64,
+    pub gate_update_cos: f64,
+    pub gate_min_salience: f64,
+    pub gate_novel_salience: f64,
+    pub gate_semantic_salience: f64,
+    pub dream_cluster_cos: f64,
+    pub dream_cluster_min_size: usize,
+    pub dream_budget: usize,
+    pub gist_min_cosine: f64,
+    pub inject_n: usize,
+    pub max_thought_affect_per_recall: usize,
+    pub enabled_perspectives: [bool; 4],
+    pub perspective_weights: [f64; 4],
+    pub mmr_lambda: f64,
+    pub min_score: f64,
+    pub relative_score: f64,
+    pub text_max: usize,
+    pub budget_chars: usize,
+    /// WAL delta entries before `EngramStore` auto-compacts into the flat snapshot.
+    pub wal_compact_threshold: usize,
+    pub ns_quotas: HashMap<String, usize>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            capacity: 100_000,
+            implicit_cap: 35_000,
+            initial_stability: DAY,
+            spacing_gain: 3.0,
+            max_stability: 10.0 * YEAR,
+            thought_affect_max_stability: DEFAULT_THOUGHT_CAP,
+            grace_period: 3.0 * DAY,
+            forget_below_r: 1e-4,
+            explicit_decay_evict_r: 0.05,
+            cosine_floor: 0.35,
+            alpha: 0.88,
+            w_dense: 0.60,
+            w_lexical: 0.30,
+            w_graph: 0.10,
+            cross_ns_weight: 0.70,
+            theta_supersede: 0.66,
+            theta_supersede_entity: 0.56,
+            conflict_damp: 0.35,
+            gate_dup_cos: 0.96,
+            gate_update_cos: 0.65,
+            gate_min_salience: 0.30,
+            gate_novel_salience: 0.45,
+            gate_semantic_salience: 0.85,
+            dream_cluster_cos: 0.65,
+            dream_cluster_min_size: 3,
+            dream_budget: 5,
+            gist_min_cosine: 0.50,
+            inject_n: 5,
+            max_thought_affect_per_recall: 2,
+            enabled_perspectives: [true, true, true, true],
+            perspective_weights: [0.85, 0.90, 0.92, 1.00],
+            mmr_lambda: 0.08,
+            min_score: 0.05,
+            relative_score: 0.20,
+            text_max: 512,
+            budget_chars: 2048,
+            wal_compact_threshold: 256,
+            ns_quotas: HashMap::new(),
+        }
+    }
+}
+
+impl Config {
+    /// 2-perspective preset (`User` + `Assistant`): coding, scheduling, factual QA.
+    pub fn factual() -> Self {
+        Self {
+            enabled_perspectives: [false, false, true, true],
+            max_thought_affect_per_recall: 0,
+            ..Self::default()
+        }
+    }
+
+    /// 3-perspective preset (`User` + `Assistant` + `Affect`): companion / daily assistant.
+    pub fn companion() -> Self {
+        Self {
+            enabled_perspectives: [false, true, true, true],
+            ..Self::default()
+        }
+    }
+
+    pub fn to_json(&self) -> Result<String, String> {
+        let val = serde_json::json!({
+            "capacity": self.capacity,
+            "implicit_cap": self.implicit_cap,
+            "initial_stability": self.initial_stability,
+            "spacing_gain": self.spacing_gain,
+            "max_stability": self.max_stability,
+            "thought_affect_max_stability": self.thought_affect_max_stability,
+            "grace_period": self.grace_period,
+            "forget_below_r": self.forget_below_r,
+            "explicit_decay_evict_r": self.explicit_decay_evict_r,
+            "cosine_floor": self.cosine_floor,
+            "alpha": self.alpha,
+            "w_dense": self.w_dense,
+            "w_lexical": self.w_lexical,
+            "w_graph": self.w_graph,
+            "cross_ns_weight": self.cross_ns_weight,
+            "theta_supersede": self.theta_supersede,
+            "theta_supersede_entity": self.theta_supersede_entity,
+            "conflict_damp": self.conflict_damp,
+            "gate_dup_cos": self.gate_dup_cos,
+            "gate_update_cos": self.gate_update_cos,
+            "gate_min_salience": self.gate_min_salience,
+            "gate_novel_salience": self.gate_novel_salience,
+            "gate_semantic_salience": self.gate_semantic_salience,
+            "dream_cluster_cos": self.dream_cluster_cos,
+            "dream_cluster_min_size": self.dream_cluster_min_size,
+            "dream_budget": self.dream_budget,
+            "gist_min_cosine": self.gist_min_cosine,
+            "inject_n": self.inject_n,
+            "max_thought_affect_per_recall": self.max_thought_affect_per_recall,
+            "enabled_perspectives": self.enabled_perspectives,
+            "perspective_weights": self.perspective_weights,
+            "mmr_lambda": self.mmr_lambda,
+            "min_score": self.min_score,
+            "relative_score": self.relative_score,
+            "text_max": self.text_max,
+            "budget_chars": self.budget_chars,
+            "wal_compact_threshold": self.wal_compact_threshold,
+            "ns_quotas": self.ns_quotas,
+        });
+        serde_json::to_string_pretty(&val).map_err(|e| e.to_string())
+    }
+
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let v: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        let obj = v.as_object().ok_or("config JSON must be an object")?;
+        let mut cfg = Self::default();
+        let get_u = |k: &str, dst: &mut usize| -> Result<(), String> {
+            if let Some(x) = obj.get(k) {
+                *dst = x.as_u64().ok_or_else(|| format!("{k} must be an integer"))? as usize;
+            }
+            Ok(())
+        };
+        let get_f = |k: &str, dst: &mut f64| -> Result<(), String> {
+            if let Some(x) = obj.get(k) {
+                *dst = x.as_f64().ok_or_else(|| format!("{k} must be a number"))?;
+            }
+            Ok(())
+        };
+        get_u("capacity", &mut cfg.capacity)?;
+        get_u("implicit_cap", &mut cfg.implicit_cap)?;
+        if obj.contains_key("capacity") && !obj.contains_key("implicit_cap") && cfg.implicit_cap >= cfg.capacity {
+            cfg.implicit_cap = (cfg.capacity / 2).max(1);
+        }
+        get_f("initial_stability", &mut cfg.initial_stability)?;
+        get_f("spacing_gain", &mut cfg.spacing_gain)?;
+        get_f("max_stability", &mut cfg.max_stability)?;
+        get_f("thought_affect_max_stability", &mut cfg.thought_affect_max_stability)?;
+        get_f("grace_period", &mut cfg.grace_period)?;
+        get_f("forget_below_r", &mut cfg.forget_below_r)?;
+        get_f("explicit_decay_evict_r", &mut cfg.explicit_decay_evict_r)?;
+        get_f("cosine_floor", &mut cfg.cosine_floor)?;
+        get_f("alpha", &mut cfg.alpha)?;
+        get_f("w_dense", &mut cfg.w_dense)?;
+        get_f("w_lexical", &mut cfg.w_lexical)?;
+        get_f("w_graph", &mut cfg.w_graph)?;
+        get_f("cross_ns_weight", &mut cfg.cross_ns_weight)?;
+        get_f("theta_supersede", &mut cfg.theta_supersede)?;
+        get_f("theta_supersede_entity", &mut cfg.theta_supersede_entity)?;
+        get_f("conflict_damp", &mut cfg.conflict_damp)?;
+        get_f("gate_dup_cos", &mut cfg.gate_dup_cos)?;
+        get_f("gate_update_cos", &mut cfg.gate_update_cos)?;
+        get_f("gate_min_salience", &mut cfg.gate_min_salience)?;
+        get_f("gate_novel_salience", &mut cfg.gate_novel_salience)?;
+        get_f("gate_semantic_salience", &mut cfg.gate_semantic_salience)?;
+        get_f("dream_cluster_cos", &mut cfg.dream_cluster_cos)?;
+        get_u("dream_cluster_min_size", &mut cfg.dream_cluster_min_size)?;
+        get_u("dream_budget", &mut cfg.dream_budget)?;
+        get_f("gist_min_cosine", &mut cfg.gist_min_cosine)?;
+        get_u("inject_n", &mut cfg.inject_n)?;
+        get_u("max_thought_affect_per_recall", &mut cfg.max_thought_affect_per_recall)?;
+        get_f("mmr_lambda", &mut cfg.mmr_lambda)?;
+        get_f("min_score", &mut cfg.min_score)?;
+        get_f("relative_score", &mut cfg.relative_score)?;
+        get_u("text_max", &mut cfg.text_max)?;
+        get_u("budget_chars", &mut cfg.budget_chars)?;
+        get_u("wal_compact_threshold", &mut cfg.wal_compact_threshold)?;
+        if let Some(arr) = obj.get("enabled_perspectives") {
+            let a = arr.as_array().ok_or("enabled_perspectives must be a 4-bool array")?;
+            if a.len() != 4 {
+                return Err("enabled_perspectives must have length 4".into());
+            }
+            for (i, item) in a.iter().enumerate() {
+                cfg.enabled_perspectives[i] = item.as_bool().ok_or("enabled_perspectives entries must be bool")?;
+            }
+        }
+        if let Some(arr) = obj.get("perspective_weights") {
+            let a = arr.as_array().ok_or("perspective_weights must be a 4-number array")?;
+            if a.len() != 4 {
+                return Err("perspective_weights must have length 4".into());
+            }
+            for (i, item) in a.iter().enumerate() {
+                cfg.perspective_weights[i] = item.as_f64().ok_or("perspective_weights entries must be number")?;
+            }
+        }
+        if let Some(q) = obj.get("ns_quotas") {
+            let qo = q.as_object().ok_or("ns_quotas must be an object")?;
+            for (k, val) in qo {
+                let n = val.as_u64().ok_or_else(|| format!("ns_quotas.{k} must be an integer"))? as usize;
+                cfg.ns_quotas.insert(k.clone(), n);
+            }
+        }
         cfg.validate()?;
-        Ok(Self { cfg, store: Box::new(Guarded(store)), embedder, clock, ids, timezone: timezone.to_owned(), write_times: Vec::new(), exposures: HashMap::new(), cursor: String::new(), scrub: String::new() })
+        Ok(cfg)
     }
 
-    /// Captures the rate limiter, recall exposures and scan cursors, never traces.
-    pub fn checkpoint(&self) -> EngineState {
-        let mut exposures: Vec<_> = self
-            .exposures
-            .iter()
-            .map(|(id, e)| (id.clone(), e.cosine, e.retrievability))
-            .collect();
-        exposures.sort_by(|a, b| a.0.cmp(&b.0));
-        EngineState {
-            write_times: self.write_times.clone(),
-            exposures,
-            dream_cursor: self.cursor.clone(),
-            scrub_cursor: self.scrub.clone(),
+    pub fn validate(&self) -> Result<(), String> {
+        if self.capacity < 2 {
+            return Err("capacity must be >= 2".into());
         }
-    }
-
-    /// Restores a checkpoint of this configuration, embedding model and account.
-    pub fn restore(&mut self, state: EngineState) {
-        self.write_times = state.write_times.into_iter().filter(|t| t.is_finite()).collect();
-        self.exposures = state
-            .exposures
-            .into_iter()
-            .filter(|(_, cosine, retrievability)| cosine.is_finite() && retrievability.is_finite())
-            .map(|(id, cosine, retrievability)| {
-                (
-                    id,
-                    Exposure {
-                        cosine,
-                        retrievability,
-                    },
-                )
-            })
-            .collect();
-        self.cursor = state.dream_cursor;
-        self.scrub = state.scrub_cursor;
-    }
-
-    // ------------------------------------------------------------------ clock
-
-    /// Current Unix time, seconds.
-    pub fn now(&self) -> f64 {
-        let t = (self.clock)();
-        if t.is_nan() { 0.0 } else { t.clamp(f64::MIN, f64::MAX) } // every time the engine reads comes from here: finite
-    }
-
-    /// Where the dream's queue resumes (the last seed examined; `""`: the start). It lives
-    /// in the engine: a host that opens a fresh engine for every dream keeps it itself.
-    pub fn dream_cursor(&self) -> &str {
-        &self.cursor
-    }
-
-    /// Resumes the dream's queue after `id` (see [`Engram::dream_cursor`]).
-    pub fn set_dream_cursor(&mut self, id: &str) {
-        self.cursor = id.to_owned();
-    }
-
-    /// Replaces the time source (seed replays run on a virtual clock).
-    pub fn set_clock(&mut self, clock: Clock) {
-        self.clock = clock;
-    }
-
-    /// Replaces the id generator (monotonic ULIDs by default).
-    pub fn set_ids(&mut self, ids: IdGen) {
-        self.ids = ids;
-    }
-
-    /// Current local time, e.g. `'2026-06-12 09:30 +09:00'`.
-    pub fn now_local(&self) -> String {
-        self.local_at(self.now())
-    }
-
-    fn local_at(&self, now: f64) -> String {
-        fmt_local(now as i64, &tz_field(&self.timezone, now))
-    }
-
-    // ------------------------------------------------- the forgetting curve (§3)
-
-    /// `R = 2^(−max(0, now − last_recall) / stability)`.
-    /// Stability is read as the engine reads every row (`clamp_stability`), so a
-    /// row straight from the store (zero, negative, NaN) cannot leave `[0, 1]`.
-    pub fn retrievability(&self, t: &Trace, now: f64) -> f64 {
-        (-(now - t.last_recall as f64).max(0.0) / self.clamp_stability(t.stability)).exp2()
-    }
-
-    /// `S·R` — proportional to the trace's total remaining retrievability.
-    pub fn strength(&self, t: &Trace, now: f64) -> f64 {
-        self.clamp_stability(t.stability) * self.retrievability(t, now)
-    }
-
-    /// A stored vector the engine can search with: the model's dimension, finite, and of
-    /// unit length up to what a quantising store loses (VECTOR_DRIFT). The store ranked and
-    /// thresholded by the very same numbers, so the engine neither rescales nor recomputes.
-    fn sound(&self, v: &[f32]) -> bool {
-        let n2 = dot(v, v);
-        v.len() == self.embedder.dimension() && n2.is_finite() && (n2 - 1.0).abs() <= VECTOR_DRIFT
-    }
-
-    /// NaN would survive min/max and never fade: an immortal trace.
-    fn clamp_stability(&self, s: f64) -> f64 {
-        (if s.is_nan() { 1.0 } else { s }).max(1.0).min(self.cfg.max_stability)
-    }
-
-    /// Cue activation: the cosine rescaled above the model's baseline.
-    fn activation(&self, cos: f64) -> f64 {
-        ((cos.min(1.0) - self.cfg.cosine_floor) / (1.0 - self.cfg.cosine_floor)).max(0.0)
-    }
-
-    /// The retrieval update as a state write: stability grows with the spacing achieved
-    /// (`1 − R`) and the cue activation `a`; `last_recall` moves to now.
-    fn retrieved<'a>(&self, t: &'a Trace, now: f64, a: f64) -> Write<'a> {
-        Write::State { id: &t.id, last_recall: now as i64, stability: self.grown(t, now, a), consolidated: t.consolidated }
-    }
-
-    /// The stability after a retrieval at activation `a`.
-    fn grown(&self, t: &Trace, now: f64, a: f64) -> f64 {
-        self.clamp_stability(t.stability * (1.0 + self.cfg.spacing_gain * a * (1.0 - self.retrievability(t, now))))
-    }
-
-    // ---------------------------------------------------------------- reading
-
-    /// A row as the engine may use it. The store is outside the engine's control (an
-    /// older version or a hand edit may have written it), so every row read is held to
-    /// the write-time rules: id valid, text, cue and timezone cleaned, stability
-    /// clamped, a vector with a non-finite component unindexed. `None`: unusable.
-    fn checked_or_invalid(&self, t: Trace) -> (bool, Trace) {
-        let text = clean_text(&t.text, self.cfg.text_max);
-        if !valid_id(&t.id) || text.is_empty() {
-            return (false, t);
+        if self.implicit_cap == 0 || self.implicit_cap >= self.capacity {
+            return Err("implicit_cap must be in 1..capacity".into());
         }
-        // A vector the engine did not write (finite, unit length) cannot be trusted as an index.
-        let (model_id, vector) = if t.vector.is_empty() || self.sound(&t.vector) {
-            (t.model_id, t.vector)
-        } else {
-            (String::new(), Vec::new()) // unindexed: the scrub in reindex() embeds it again
-        };
-        (
-            true,
-            Trace {
-                text,
-                cue: clean_text(&t.cue, self.cfg.text_max),
-                tz: clean_tz(&t.tz, TZ_MAX),
-                stability: self.clamp_stability(t.stability),
-                model_id,
-                vector,
-                ..t
-            },
-        )
-    }
-
-    fn checked(&self, t: Trace) -> Option<Trace> {
-        let (ok, t) = self.checked_or_invalid(t);
-        ok.then_some(t)
-    }
-
-    /// Up to `limit` usable rows of `view`. The store lists rows the engine cannot use
-    /// (empty text, bad id, an unsound vector), so when some are dropped the read widens
-    /// until `limit` usable rows are found or the view ends: no "first N" is ever
-    /// answered from junk alone. Every read of an ordered view goes through here.
-    fn find(&self, view: View<'_>, limit: usize) -> Result<Vec<Trace>> {
-        // Widening is bounded: a view headed by more unusable rows than JUNK_READ + 8·limit
-        // is read no further (eviction removes such rows first, so this is a damaged store).
-        let reach = limit.saturating_mul(8).saturating_add(JUNK_READ);
-        let mut ask = limit;
-        loop {
-            let rows = self.store.find(view, ask)?;
-            let exhausted = rows.len() < ask;
-            let usable: Vec<Trace> = rows.into_iter().filter_map(|t| self.checked(t)).collect();
-            if usable.len() >= limit || exhausted || ask >= reach {
-                return Ok(usable.into_iter().take(limit).collect());
-            }
-            ask = ask.saturating_mul(2).min(reach);
+        let reals = [
+            self.initial_stability,
+            self.spacing_gain,
+            self.max_stability,
+            self.thought_affect_max_stability,
+            self.grace_period,
+            self.forget_below_r,
+            self.explicit_decay_evict_r,
+            self.cosine_floor,
+            self.alpha,
+            self.w_dense,
+            self.w_lexical,
+            self.w_graph,
+            self.cross_ns_weight,
+            self.theta_supersede,
+            self.theta_supersede_entity,
+            self.conflict_damp,
+            self.gate_dup_cos,
+            self.gate_update_cos,
+            self.gate_min_salience,
+            self.gate_novel_salience,
+            self.gate_semantic_salience,
+            self.dream_cluster_cos,
+            self.gist_min_cosine,
+            self.mmr_lambda,
+            self.min_score,
+            self.relative_score,
+            self.perspective_weights[0],
+            self.perspective_weights[1],
+            self.perspective_weights[2],
+            self.perspective_weights[3],
+        ];
+        if reals.iter().any(|x| !x.is_finite()) {
+            return Err("all real config parameters must be finite".into());
         }
-    }
-
-    /// The `k` best usable hits, and the cosine of the k-th when the store may hold more.
-    /// The store ranks rows it cannot judge, so when some are dropped the search widens
-    /// until `k` usable hits are found or the store runs out: junk nearer than the real
-    /// answer never hides it. The cosine is recomputed from the vector that passed
-    /// [`Self::sound`] — with the same `dot` the store uses, so an honest store gives the
-    /// same number — and held to `min_cos`; it is never above 1 and a non-finite one is no match.
-    fn near(&self, q: &[f32], min_cos: f64, k: usize, stated_by: Option<i64>) -> Result<(Vec<Hit>, Option<f64>)> {
-        // No search can return more rows than the store holds, so that bounds the widening (and
-        // a store that answers every ask in full, however large, is not asked for ever more).
-        let reach = self.store.count(View::All)?.min(NEAR_REACH_MAX).max(k);
-        let mut ask = k;
-        let usable = loop {
-            let hits = self.store.near(q, self.embedder.model_id(), min_cos, ask, stated_by)?;
-            let exhausted = hits.len() < ask;
-            let usable: Vec<Hit> = hits
-                .into_iter()
-                .filter(|h| h.trace.vector.len() == q.len())
-                .filter_map(|h| {
-                    let trace = self.checked(h.trace)?;
-                    if trace.vector.len() != q.len() {
-                        return None;
-                    }
-                    let cos = dot(&trace.vector, q);
-                    (cos.is_finite() && cos >= min_cos).then(|| Hit { trace, cos: cos.min(1.0) })
-                })
-                .collect();
-            if usable.len() >= k || exhausted || ask >= reach {
-                break usable;
-            }
-            ask = ask.saturating_mul(2).min(reach);
-        };
-        let kth = (usable.len() >= k).then(|| usable[k.max(1) - 1].cos);
-        Ok((usable.into_iter().take(k).collect(), kth))
-    }
-
-    /// Applies one operation's writes as one atomic commit. Everything that removes or
-    /// rewrites a trace goes through here, so a removed trace cannot keep a citation
-    /// window open: a later trace under the same id (a generator derived from text and
-    /// time repeats ids), or a row rewritten behind the engine's back, would inherit its boost.
-    fn commit(&mut self, writes: &[Write<'_>]) -> Result<()> {
-        if writes.is_empty() {
-            return Ok(());
+        if !(0.0..1.0).contains(&self.cosine_floor) {
+            return Err("cosine_floor must be in [0, 1)".into());
         }
-        self.store.write(writes)?;
-        for w in writes {
-            match w {
-                Write::Remove(id) => self.exposures.remove(*id),
-                Write::Insert(t) => self.exposures.remove(&t.id),
-                _ => None,
-            };
+        if !(0.0..=1.0).contains(&self.alpha) || !(0.0..=1.0).contains(&self.cross_ns_weight) {
+            return Err("alpha and cross_ns_weight must be in [0, 1]".into());
+        }
+        if !(0.0..1.0).contains(&self.forget_below_r) || !(0.0..=1.0).contains(&self.explicit_decay_evict_r) {
+            return Err("decay thresholds must be in [0, 1)".into());
+        }
+        if self.max_stability < 1.0 || self.initial_stability <= 0.0 || self.initial_stability > self.max_stability {
+            return Err("invalid stability bounds".into());
+        }
+        if self.thought_affect_max_stability < 1.0 || self.thought_affect_max_stability > self.max_stability {
+            return Err("thought_affect_max_stability must be in [1.0, max_stability]".into());
+        }
+        if self.perspective_weights.iter().any(|&w| !(0.0..=1.0).contains(&w)) {
+            return Err("perspective_weights must each be in [0.0, 1.0]".into());
+        }
+        if !(0.0..=1.0).contains(&self.theta_supersede)
+            || !(0.0..=1.0).contains(&self.theta_supersede_entity)
+            || !(0.0..=1.0).contains(&self.dream_cluster_cos)
+        {
+            return Err("supersede and dream cluster cosine thresholds must be in [0.0, 1.0]".into());
+        }
+        if !(0.0..=1.0).contains(&self.gate_min_salience)
+            || !(0.0..=1.0).contains(&self.gate_novel_salience)
+            || !(0.0..=1.0).contains(&self.gate_semantic_salience)
+        {
+            return Err("salience gate thresholds must be in [0.0, 1.0]".into());
+        }
+        let w_sum = self.w_dense + self.w_lexical + self.w_graph;
+        if (w_sum - 1.0).abs() > 1e-6 || self.w_dense < 0.0 || self.w_lexical < 0.0 || self.w_graph < 0.0 {
+            return Err("hybrid weights must be non-negative and sum to 1.0".into());
+        }
+        if !(0.0..=0.45).contains(&self.conflict_damp) {
+            return Err("conflict_damp must be in [0, 0.45]".into());
+        }
+        let quota_sum: usize = self.ns_quotas.values().sum();
+        if quota_sum > self.capacity {
+            return Err(format!("sum of namespace quotas ({quota_sum}) exceeds capacity ({})", self.capacity));
         }
         Ok(())
     }
+}
 
-    /// Applies changes that originate outside the engine (another device's synced rows)
-    /// as one atomic commit; nothing is rebuilt. State-only changes are [`Write::State`];
-    /// new or changed text is [`Write::Insert`] (with `model_id` `""` and no vector when
-    /// the host has none: call [`Engram::reindex`] afterwards to embed it); deletions are
-    /// [`Write::Remove`]. A row an insert or removal touches loses its citation window.
-    pub fn apply(&mut self, writes: &[Write<'_>]) -> Result<()> {
-        self.commit(writes)
+/// One memory trace record (vector stored separately in the Int8 Split-SoA slab).
+#[derive(Clone, Debug)]
+pub struct Trace {
+    pub id: u64,
+    pub namespace: String,
+    pub text: String,
+    pub perspective: Perspective,
+    pub encoding: EncodingMode,
+    pub kind: MemoryKind,
+    pub created_at: i64,
+    pub tz: String,
+    pub last_recall: i64,
+    pub stability: f64,
+    pub consolidated: bool,
+    pub entities: Vec<String>,
+    pub supersedes: Option<u64>,
+    pub model_id: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum ObserveOutcome {
+    FilteredOut,
+    Reinforced { id: u64, promoted: bool },
+    Encoded { id: u64, superseded: Option<u64>, evicted: Vec<u64> },
+}
+
+#[derive(Clone, Debug)]
+pub struct Recalled {
+    pub id: u64,
+    pub namespace: String,
+    pub perspective: Perspective,
+    pub encoding: EncodingMode,
+    pub kind: MemoryKind,
+    pub text: String,
+    pub score: f64,
+    pub dense: f64,
+    pub lexical: f64,
+    pub graph: f64,
+    pub retrievability: f64,
+    pub damped: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Recall {
+    pub pack_text: String,
+    pub items: Vec<Recalled>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub records: usize,
+    pub implicit: usize,
+    pub labile: usize,
+    pub stale: usize,
+}
+
+/// Complete reversible consolidation record (including Int8 vectors & incoming supersede edges).
+#[derive(Clone, Debug)]
+pub struct ConsolidationReport {
+    pub action: DreamAction,
+    pub absorbed: Vec<(Trace, QuantVec)>,
+    pub incoming_supersedes: Vec<(u64, u64)>,
+    pub gists: Vec<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Exposure {
+    activation: f64,
+    retrievability: f64,
+}
+
+/// Finite human retrievability curve `R(t) = 2^(-max(0, dt)/S) ∈ (0, 1]` (Why3 verified).
+/// Applies uniformly to ALL memory kinds — no memory is mathematically immortal.
+#[inline]
+pub fn retrievability_finite(stability: f64, last_recall: i64, now: f64) -> f64 {
+    let s = if stability.is_finite() && stability >= 1.0 { stability } else { 1.0 };
+    let dt = (now - last_recall as f64).max(0.0);
+    (-dt / s).exp2()
+}
+
+/// Exact log2-space remaining strength `log2(S * R(t)) = log2(S) - dt/S` (zero `exp2()`, underflow-proof).
+#[inline]
+pub fn log_strength(stability: f64, last_recall: i64, now: f64) -> f64 {
+    let s = if stability.is_finite() && stability >= 1.0 { stability } else { 1.0 };
+    let dt = (now - last_recall as f64).max(0.0);
+    s.log2() - dt / s
+}
+
+/// In-memory ENGRAM v2.3 Engine (runs identically on native and `wasm32`).
+pub struct Engram {
+    pub(crate) cfg: Config,
+    pub(crate) policy: Box<dyn MemoryPolicy>,
+    pub(crate) next_id: u64,
+    pub(crate) traces: HashMap<u64, Trace>,
+    pub(crate) slab: FlatInt8Slab,
+    exact_hash: HashMap<u64, Vec<u64>>,
+    pub(crate) superseded_by: HashMap<u64, HashSet<u64>>,
+    ns_counts: HashMap<String, usize>,
+    implicit_count: usize,
+    pub(crate) index: HybridIndex,
+    exposures: HashMap<u64, Exposure>,
+    default_tz: String,
+    default_model_id: String,
+}
+
+impl Engram {
+    pub fn new(cfg: Config) -> Result<Self, String> {
+        Self::with_policy(cfg, Box::new(DefaultPolicy))
     }
 
-    /// The trace with `id`.
-    pub fn memory(&self, id: &str) -> Result<Option<Trace>> {
-        Ok(self.find(View::Id(id), 1)?.pop())
+    pub fn with_policy(cfg: Config, policy: Box<dyn MemoryPolicy>) -> Result<Self, String> {
+        cfg.validate()?;
+        Ok(Self {
+            cfg,
+            policy,
+            next_id: 1,
+            traces: HashMap::new(),
+            slab: FlatInt8Slab::default(),
+            exact_hash: HashMap::new(),
+            superseded_by: HashMap::new(),
+            ns_counts: HashMap::new(),
+            implicit_count: 0,
+            index: HybridIndex::default(),
+            exposures: HashMap::new(),
+            default_tz: "UTC".to_owned(),
+            default_model_id: String::new(),
+        })
     }
 
-    /// The active parameters.
+    pub fn set_defaults(&mut self, tz: impl Into<String>, model_id: impl Into<String>) {
+        self.default_tz = tz.into();
+        self.default_model_id = model_id.into();
+    }
+
     pub fn config(&self) -> &Config {
         &self.cfg
     }
 
-    /// The store (read-only: every write goes through the engine).
-    pub fn store(&self) -> &dyn Storage {
-        self.store.as_ref()
-    }
-
-    /// Counts of all traces and of the labile ones the dream can take (indexed under the current model).
-    pub fn stats(&self) -> Result<Stats> {
-        let model_id = self.embedder.model_id();
-        Ok(Stats { records: self.store.count(View::All)?, labile: self.store.count(View::Labile { model_id, after: "" })? })
-    }
-
-    /// Erases everything.
-    pub fn reset(&mut self) -> Result<()> {
-        self.store.clear()?;
-        self.write_times.clear();
-        self.exposures.clear();
-        self.cursor.clear();
-        self.scrub.clear();
+    pub fn set_config(&mut self, cfg: Config) -> Result<(), String> {
+        cfg.validate()?;
+        self.cfg = cfg;
         Ok(())
     }
 
-    /// A fresh, valid ([`valid_id`]) id no trace (nor `taken`) has: a gist that repeats
-    /// its seed's text in the same millisecond must not inherit — and then lose — the
-    /// seed's id under a generator derived from text and time. A generator stuck on
-    /// invalid or used ids is an error.
-    fn new_id(&mut self, millis: i64, text: &str, taken: &[String]) -> Result<String> {
-        for _ in 0..64 {
-            let id = (self.ids)(millis, text);
-            if valid_id(&id) && !taken.contains(&id) && self.store.find(View::Id(&id), 1)?.is_empty() {
-                return Ok(id);
-            }
-        }
-        Err("the id generator keeps returning ids that are invalid or in use".into())
+    pub fn set_policy(&mut self, policy: Box<dyn MemoryPolicy>) {
+        self.policy = policy;
     }
 
-    /// A freshly embedded vector, normalised — or `None` when the embedder contradicted
-    /// its own dimension or returned a zero or non-finite vector (handled like an
-    /// offline embedder: indexed on a later attempt).
-    fn vector(&self, v: &[f32]) -> Option<Vec<f32>> {
-        let n = normalized(v);
-        let n2 = dot(&n, &n);
-        (v.len() == self.embedder.dimension() && n2.is_finite() && (n2 - 1.0).abs() <= 1e-3).then_some(n)
+    pub fn len(&self) -> usize {
+        self.traces.len()
     }
 
-    /// Re-embeds up to `limit` traces not indexed under the current model, newest first,
-    /// and scrubs: one page of rows per call, resuming where the last call stopped and
-    /// wrapping around, is checked for a vector the engine cannot use (a wrong dimension,
-    /// a rescaled, zero or non-finite vector under the current model, which the store
-    /// still lists as indexed) and those are embedded again. An offline embedder leaves
-    /// them for a later call. Returns how many were indexed.
-    pub fn reindex(&mut self, limit: usize) -> Result<usize> {
-        if limit == 0 {
-            return Ok(0);
-        }
-        let model_id = self.embedder.model_id().to_owned();
-        let mut stale = self.find(View::Stale { model_id: &model_id }, limit)?;
-        let page = self.store.find(View::After(&self.scrub), REINDEX_BATCH.min(limit))?;
-        self.scrub = page.last().map_or_else(String::new, |t| t.id.clone());
-        for t in page {
-            let unsound = t.model_id == model_id && (t.vector.is_empty() || !self.sound(&t.vector));
-            if let Some(t) = self.checked(t).filter(|t| unsound && !stale.iter().any(|s| s.id == t.id)) {
-                stale.push(Trace { model_id: String::new(), vector: Vec::new(), ..t });
-            }
-        }
-        let mut done = 0;
-        for batch in stale.chunks(REINDEX_BATCH) {
-            let texts: Vec<&str> = batch.iter().map(|t| t.text.as_str()).collect();
-            // An embedder that fails, or answers with a different count, is offline for now.
-            let Some(raw) = self.embedder.embed_documents(&texts).ok().filter(|v| v.len() == texts.len()) else { break };
-            let vectors: Vec<(&Trace, Vec<f32>)> = batch.iter().zip(&raw).filter_map(|(t, v)| Some((t, self.vector(v)?))).collect();
-            let writes: Vec<Write<'_>> = vectors.iter().map(|(t, v)| Write::Index { id: &t.id, model_id: &model_id, vector: v }).collect();
-            self.commit(&writes)?;
-            done += writes.len();
-        }
-        Ok(done)
+    pub fn is_empty(&self) -> bool {
+        self.traces.is_empty()
     }
 
-    // ------------------------------------------------------- wake phase (§4)
+    pub fn implicit_len(&self) -> usize {
+        self.implicit_count
+    }
 
-    /// Stores one self-contained proposition. Exact duplicates are rehearsed; anything
-    /// else is inserted, never overwritten. A write whose `cue` reactivates an older
-    /// trace is born labile for the dream to adjudicate. Over capacity, the weakest trace
-    /// past the grace period is forgotten. `salience` (0–10) scales S0.
-    pub fn remember(&mut self, text: &str, salience: f64, cue: &str) -> Result<Remembered> {
-        let now = self.now();
-        let text = clean_text(text, self.cfg.text_max);
-        let cue = clean_text(cue, self.cfg.text_max);
-        if text.is_empty() {
-            return Ok(Remembered::Rejected);
-        }
-        // The first usable trace with this text (an unusable older one must not hide it).
-        if let Some(t) = self.find(View::Text(&text), TEXT_PROBE)?.into_iter().next() {
-            let w = self.retrieved(&t, now, 1.0);
-            self.commit(&[w])?;
-            // Built here, not read back: the write has landed, so no later failure may report an error.
-            return Ok(Remembered::Reinforced(Trace { last_recall: now as i64, stability: self.grown(&t, now, 1.0), ..t }));
-        }
-        let day_ago = now - 86_400.0;
-        // A clock stepped back leaves recent writes stamped slightly ahead: they still count.
-        // Writes further ahead than a day (a clock that ran far ahead) do not.
-        self.write_times.retain(|&t| t >= day_ago && t <= now + 86_400.0);
-        if self.write_times.len() >= self.cfg.writes_per_day {
-            return Ok(Remembered::RateLimited { text });
-        }
-        let v = self.embedder.embed_documents(&[&text]).ok().and_then(|vs| vs.into_iter().next()).and_then(|v| self.vector(&v));
-        let model_id = self.embedder.model_id().to_owned();
-        let (nearest, cued) = match &v {
-            Some(v) => {
-                let (q, cued) = self.cue_vectors(&[(cue.as_str(), v.as_slice())]).remove(0);
-                (self.near(&q, self.cfg.theta_related, 1, None)?.0.pop(), cued)
+    pub fn get(&self, id: u64) -> Option<&Trace> {
+        self.traces.get(&id)
+    }
+
+    pub fn get_quant(&self, id: u64) -> Option<QuantVec> {
+        self.slab.get_quant(id)
+    }
+
+    pub fn traces(&self) -> impl Iterator<Item = &Trace> {
+        self.traces.values()
+    }
+
+    pub fn namespace_counts(&self) -> &HashMap<String, usize> {
+        &self.ns_counts
+    }
+
+    pub fn stats(&self, active_model_id: &str) -> Stats {
+        let mut labile = 0usize;
+        let mut stale = 0usize;
+        for t in self.traces.values() {
+            if !t.consolidated {
+                labile += 1;
             }
-            None => (None, false),
+            if !active_model_id.is_empty() && t.model_id != active_model_id {
+                stale += 1;
+            }
+        }
+        Stats {
+            records: self.traces.len(),
+            implicit: self.implicit_count,
+            labile,
+            stale,
+        }
+    }
+
+    #[inline]
+    pub fn retrievability(&self, t: &Trace, now: f64) -> f64 {
+        let s = self.clamp_stability(t.stability, t.perspective);
+        retrievability_finite(s, t.last_recall, now)
+    }
+
+    #[inline]
+    pub fn strength(&self, t: &Trace, now: f64) -> f64 {
+        let s = self.clamp_stability(t.stability, t.perspective);
+        s * retrievability_finite(s, t.last_recall, now)
+    }
+
+    #[inline]
+    pub(crate) fn clamp_stability(&self, s: f64, p: Perspective) -> f64 {
+        let s = if s.is_finite() { s } else { 1.0 };
+        let cap = if matches!(p, Perspective::Thought | Perspective::Affect) {
+            self.cfg.thought_affect_max_stability.min(self.cfg.max_stability)
+        } else {
+            self.cfg.max_stability
         };
-        // A cue that could not be embedded, or an unindexed trace, might be what this
-        // write reactivates: then it is not known to reactivate nothing, and it stays
-        // labile until a dream can tell.
-        let consolidated = cued && nearest.is_none() && self.find(View::Stale { model_id: &model_id }, 1)?.is_empty();
-        let sal = if salience.is_nan() { 1.0 } else { salience.clamp(0.0, 10.0) };
-        let trace = Trace {
-            id: self.new_id((now * 1000.0) as i64, &text, &[])?,
+        s.clamp(1.0, cap)
+    }
+
+    fn find_exact(&self, ns: &str, text: &str) -> Option<u64> {
+        let h = hash_ns_text(ns, text);
+        self.exact_hash.get(&h)?.iter().copied().find(|&id| {
+            self.traces.get(&id).is_some_and(|t| t.namespace == ns && t.text == text)
+        })
+    }
+
+    /// Conscious / Explicit encoding (bypasses unconscious salience gate).
+    #[allow(clippy::too_many_arguments)]
+    pub fn remember_explicit(
+        &mut self,
+        namespace: &str,
+        text: &str,
+        kind: MemoryKind,
+        salience: f64,
+        explicit_entities: &[String],
+        vec_f32: &[f32],
+        now: f64,
+    ) -> ObserveOutcome {
+        self.encode_internal(
+            namespace,
             text,
-            created_at: now as i64,
-            tz: clean_tz(&tz_field(&self.timezone, now), TZ_MAX),
-            last_recall: now as i64,
-            stability: self.clamp_stability(self.cfg.initial_stability * sal),
-            consolidated,
-            cue,
-            model_id: if v.is_some() { model_id } else { String::new() },
-            vector: v.unwrap_or_default(),
-        };
-        let victims = self.victims(&trace, now)?;
-        let mut writes = vec![Write::Insert(&trace)];
-        writes.extend(victims.iter().map(|t| Write::Remove(&t.id)));
-        self.commit(&writes)?;
-        self.write_times.push(now); // counted once the write has landed: a failed one costs no slot
-        Ok(Remembered::Inserted { cosine: nearest.map_or(0.0, |h| h.cos), evicted: victims.iter().find(|v| v.id == trace.id).or(victims.last()).cloned(), trace })
+            Perspective::User,
+            EncodingMode::Explicit,
+            kind,
+            salience,
+            explicit_entities,
+            vec_f32,
+            now,
+        )
     }
 
-    /// The traces to forget so that `new` fits, weakest first (lowest `log2 strength`)
-    /// among the traces past the grace period. Traces inside it are protected unless
-    /// they exceed a tenth of the capacity (a flood evicts its own members) or too few
-    /// older traces exist. `new` itself may be the victim. The candidates are the heads
-    /// of every stability band ([`Trace::band`]) — every band, not only those up to the
-    /// configured maximum: a row stored above it (a lowered cap, another writer) must
-    /// still die. One short index read per band. Rows are ranked as [`Self::checked`]
-    /// reads them; a row it cannot use counts against the capacity and dies first.
-    fn victims(&self, new: &Trace, now: f64) -> Result<Vec<Trace>> {
-        let total = self.store.count(View::All)?.saturating_add(1);
-        let excess = total.saturating_sub(self.cfg.capacity);
-        if excess == 0 {
-            return Ok(Vec::new());
+    /// Unconscious / Implicit stream observation (zero-LLM 3-band salience gate).
+    pub fn observe(
+        &mut self,
+        namespace: &str,
+        text: &str,
+        perspective: Perspective,
+        explicit_entities: &[String],
+        vec_f32: &[f32],
+        now: f64,
+    ) -> ObserveOutcome {
+        if !self.cfg.enabled_perspectives[perspective as usize] || !self.policy.accept_perspective(perspective) {
+            return ObserveOutcome::FilteredOut;
+        }
+        let clean = clean_text(text, self.cfg.text_max);
+        if clean.is_empty() {
+            return ObserveOutcome::FilteredOut;
+        }
+        let ns = normalize_ns(namespace);
+        let entities = extract_entities(&clean, explicit_entities);
+        let salience = self.policy.salience(&clean, perspective, &entities);
+        let salience = if salience.is_finite() { salience.clamp(0.0, 1.0) } else { 0.0 };
+        if salience < self.cfg.gate_min_salience {
+            return ObserveOutcome::FilteredOut;
+        }
+        let qvec = QuantVec::from_f32(vec_f32);
+
+        let mut best_match: Option<(u64, f64)> = None;
+        for (slot, &id) in self.slab.ids.iter().enumerate() {
+            let Some(t) = self.traces.get(&id) else { continue };
+            if t.namespace != ns {
+                continue;
+            }
+            let cos = self.slab.dot_at(slot, &qvec);
+            if best_match.is_none_or(|(_, b)| cos > b) {
+                best_match = Some((id, cos));
+            }
+        }
+
+        if let Some((hit_id, cos)) = best_match {
+            if cos >= self.cfg.gate_dup_cos {
+                let same_or_higher = self.traces.get(&hit_id).is_some_and(|t| {
+                    perspective == t.perspective || perspective == Perspective::User
+                });
+                if same_or_higher {
+                    let promoted = self.reinforce_and_ground(hit_id, perspective, now);
+                    return ObserveOutcome::Reinforced { id: hit_id, promoted };
+                }
+            }
+            // Synaptic Tagging & Capture: User corroborates a prior Thought/Assistant trace.
+            if perspective == Perspective::User
+                && cos >= 0.72
+                && let Some(t) = self.traces.get(&hit_id)
+                && matches!(t.perspective, Perspective::Thought | Perspective::Assistant)
+                && t.kind == MemoryKind::Episodic
+            {
+                self.reinforce_and_ground(hit_id, Perspective::User, now);
+            }
+        }
+
+        let in_update_band = best_match.is_some_and(|(_, cos)| cos >= self.cfg.gate_update_cos);
+        if !in_update_band && salience < self.cfg.gate_novel_salience {
+            return ObserveOutcome::FilteredOut;
+        }
+        let kind = if perspective == Perspective::User && salience >= self.cfg.gate_semantic_salience {
+            MemoryKind::Semantic
+        } else {
+            MemoryKind::Episodic
+        };
+        self.encode_internal(ns, &clean, perspective, EncodingMode::Implicit, kind, salience, explicit_entities, vec_f32, now)
+    }
+
+    fn reinforce_and_ground(&mut self, id: u64, incoming: Perspective, now: f64) -> bool {
+        let Some(snap) = self.traces.get(&id).cloned() else { return false };
+        let r = self.retrievability(&snap, now);
+        let mut promoted = false;
+        let new_persp = if incoming == Perspective::User
+            && matches!(snap.perspective, Perspective::Thought | Perspective::Assistant)
+        {
+            promoted = true;
+            Perspective::User
+        } else {
+            snap.perspective
+        };
+        let new_kind = if promoted && snap.kind == MemoryKind::Episodic {
+            MemoryKind::Semantic
+        } else {
+            snap.kind
+        };
+        let grown = self.clamp_stability(snap.stability * (1.0 + self.cfg.spacing_gain * (1.0 - r)), new_persp);
+        if let Some(tm) = self.traces.get_mut(&id) {
+            tm.perspective = new_persp;
+            tm.kind = new_kind;
+            tm.stability = grown;
+            tm.last_recall = now as i64;
+        }
+        promoted
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_internal(
+        &mut self,
+        namespace: &str,
+        text: &str,
+        perspective: Perspective,
+        encoding: EncodingMode,
+        kind: MemoryKind,
+        salience: f64,
+        explicit_entities: &[String],
+        vec_f32: &[f32],
+        now: f64,
+    ) -> ObserveOutcome {
+        let clean = clean_text(text, self.cfg.text_max);
+        if clean.is_empty() {
+            return ObserveOutcome::FilteredOut;
+        }
+        let ns = normalize_ns(namespace).to_owned();
+        let new_rank = epistemic_rank(perspective, encoding, kind);
+
+        if let Some(existing_id) = self.find_exact(&ns, &clean) {
+            let mut promoted = false;
+            if let Some(old) = self.traces.get(&existing_id).cloned() {
+                let old_rank = epistemic_rank(old.perspective, old.encoding, old.kind);
+                let r = self.retrievability(&old, now);
+                let target_p = if new_rank > old_rank { promoted = true; perspective } else { old.perspective };
+                let target_enc = if new_rank > old_rank { encoding } else { old.encoding };
+                let target_kind = if new_rank > old_rank { kind } else { old.kind };
+                let grown = self.clamp_stability(old.stability * (1.0 + self.cfg.spacing_gain * (1.0 - r)), target_p);
+                if let Some(tm) = self.traces.get_mut(&existing_id) {
+                    if tm.encoding == EncodingMode::Implicit && target_enc == EncodingMode::Explicit {
+                        self.implicit_count = self.implicit_count.saturating_sub(1);
+                    }
+                    tm.perspective = target_p;
+                    tm.encoding = target_enc;
+                    tm.kind = target_kind;
+                    tm.stability = grown;
+                    tm.last_recall = now as i64;
+                }
+            }
+            return ObserveOutcome::Reinforced { id: existing_id, promoted };
+        }
+
+        let qvec = QuantVec::from_f32(vec_f32);
+        let entities = extract_entities(&clean, explicit_entities);
+        let ent_set: HashSet<&str> = entities.iter().map(String::as_str).collect();
+
+        let has_update_cue = self.policy.is_update(&clean);
+        let mut best_old: Option<(u64, f64, f64)> = None;
+        if has_update_cue && !qvec.data.is_empty() {
+            for (slot, &old_id) in self.slab.ids.iter().enumerate() {
+                let Some(t) = self.traces.get(&old_id) else { continue };
+                if t.namespace != ns {
+                    continue;
+                }
+                let old_rank = epistemic_rank(t.perspective, t.encoding, t.kind);
+                if !can_supersede(new_rank, old_rank) {
+                    continue;
+                }
+                let cos = self.slab.dot_at(slot, &qvec);
+                let shared_ent = !ent_set.is_empty() && t.entities.iter().any(|e| ent_set.contains(e.as_str()));
+                let thresh = if shared_ent { self.cfg.theta_supersede_entity } else { self.cfg.theta_supersede };
+                if cos >= thresh && best_old.is_none_or(|(_, b, _)| cos > b) {
+                    best_old = Some((old_id, cos, t.stability));
+                }
+            }
+        }
+        let supersedes = best_old.map(|(id, _, _)| id);
+
+        let id = self.next_id;
+        self.next_id += 1;
+        let sal = if salience.is_finite() { salience.clamp(0.25, 10.0) } else { 1.0 };
+        let base_s = match (encoding, kind, perspective) {
+            // Invariant starts with 90-day half-life (strong, yet finite & naturally decaying!)
+            (_, MemoryKind::Invariant, _) => self.cfg.initial_stability * 90.0 * sal,
+            (EncodingMode::Explicit, MemoryKind::Semantic, _) => self.cfg.initial_stability * 14.0 * sal,
+            (EncodingMode::Implicit, MemoryKind::Semantic, _) => self.cfg.initial_stability * 14.0 * sal,
+            (_, _, Perspective::Affect) => self.cfg.initial_stability * 4.0 * sal,
+            (_, _, Perspective::Thought) => self.cfg.initial_stability * 3.0 * sal,
+            (_, _, Perspective::Assistant) => self.cfg.initial_stability * 7.0 * sal,
+            (EncodingMode::Explicit, MemoryKind::Episodic, _) => self.cfg.initial_stability * 3.0 * sal,
+            (EncodingMode::Implicit, MemoryKind::Episodic, _) => self.cfg.initial_stability * 2.0 * sal,
+        };
+        let stability = if let Some((_, _, old_s)) = best_old {
+            let kind_cap = match (encoding, kind) {
+                (EncodingMode::Implicit, MemoryKind::Episodic) => 7.0 * DAY,
+                (EncodingMode::Implicit, MemoryKind::Semantic) => 30.0 * DAY,
+                _ => self.cfg.max_stability,
+            };
+            let inherited = (0.5 * old_s).max(base_s).min(kind_cap);
+            self.clamp_stability(inherited, perspective)
+        } else {
+            self.clamp_stability(base_s, perspective)
+        };
+
+        let trace = Trace {
+            id,
+            namespace: ns,
+            text: clean,
+            perspective,
+            encoding,
+            kind,
+            created_at: now as i64,
+            tz: self.default_tz.clone(),
+            last_recall: now as i64,
+            stability,
+            consolidated: supersedes.is_none(),
+            entities,
+            supersedes,
+            model_id: if qvec.data.is_empty() { String::new() } else { self.default_model_id.clone() },
+        };
+        self.insert_trace(trace, &qvec);
+        let evicted = self.evict_soft_dual_tier(id, encoding, now);
+        ObserveOutcome::Encoded { id, superseded: supersedes, evicted }
+    }
+
+    pub(crate) fn insert_trace(&mut self, t: Trace, qvec: &QuantVec) {
+        let id = t.id;
+        if id >= self.next_id {
+            self.next_id = id + 1;
+        }
+        if !qvec.data.is_empty() {
+            self.slab.insert(id, qvec);
+        }
+        let h = hash_ns_text(&t.namespace, &t.text);
+        self.exact_hash.entry(h).or_default().push(id);
+        *self.ns_counts.entry(t.namespace.clone()).or_insert(0) += 1;
+        if t.encoding == EncodingMode::Implicit {
+            self.implicit_count += 1;
+        }
+        self.index.add(id, &t.text, &t.entities);
+        if let Some(old_id) = t.supersedes {
+            self.superseded_by.entry(old_id).or_default().insert(id);
+        }
+        self.traces.insert(id, t);
+    }
+
+    pub(crate) fn remove_trace(&mut self, id: u64) -> Option<(Trace, QuantVec, Vec<u64>)> {
+        let t = self.traces.remove(&id)?;
+        let qvec = self.slab.remove(id).unwrap_or(QuantVec { scale: 1.0, data: Vec::new() });
+        let h = hash_ns_text(&t.namespace, &t.text);
+        if let Some(bucket) = self.exact_hash.get_mut(&h) {
+            bucket.retain(|&x| x != id);
+            if bucket.is_empty() {
+                self.exact_hash.remove(&h);
+            }
+        }
+        if let Some(c) = self.ns_counts.get_mut(&t.namespace) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                self.ns_counts.remove(&t.namespace);
+            }
+        }
+        if t.encoding == EncodingMode::Implicit {
+            self.implicit_count = self.implicit_count.saturating_sub(1);
+        }
+        self.index.remove(id);
+        self.exposures.remove(&id);
+        if let Some(old_id) = t.supersedes
+            && let Some(set) = self.superseded_by.get_mut(&old_id)
+        {
+            set.remove(&id);
+            if set.is_empty() {
+                self.superseded_by.remove(&old_id);
+            }
+        }
+        let incoming: Vec<u64> = self
+            .superseded_by
+            .remove(&id)
+            .map(|s| s.into_iter().collect())
+            .unwrap_or_default();
+        Some((t, qvec, incoming))
+    }
+
+    /// Updates a trace's embedding vector (e.g. after switching embedding model via `/memory reindex`).
+    pub fn update_vector(&mut self, id: u64, model_id: &str, vec_f32: &[f32]) -> bool {
+        let Some(t) = self.traces.get_mut(&id) else { return false };
+        let q = QuantVec::from_f32(vec_f32);
+        if q.data.is_empty() {
+            return false;
+        }
+        t.model_id = model_id.to_owned();
+        self.slab.insert(id, &q);
+        true
+    }
+
+    pub fn forget(&mut self, id: u64) -> bool {
+        self.remove_trace(id).is_some()
+    }
+
+    pub fn forget_namespace(&mut self, namespace: &str) -> usize {
+        let ns = normalize_ns(namespace);
+        let ids: Vec<u64> = self
+            .traces
+            .values()
+            .filter(|t| t.namespace == ns)
+            .map(|t| t.id)
+            .collect();
+        let n = ids.len();
+        for id in ids {
+            self.remove_trace(id);
+        }
+        n
+    }
+
+    /// Naturally fades out ANY trace (including `Explicit` & `Invariant`) whose retrievability has
+    /// decayed below `cfg.forget_below_r` (default `1e-4` ≈ 13.3 half-lives of total disuse).
+    pub fn prune_decayed(&mut self, now: f64) -> Vec<u64> {
+        if self.cfg.forget_below_r <= 0.0 {
+            return Vec::new();
         }
         let cutoff = (now - self.cfg.grace_period) as i64;
-        // Only compared with capacity / 10 below: counting stops one past it.
-        let young = self.store.count_up_to(View::Young { created_after: cutoff }, self.cfg.capacity / 10 + 1)?.saturating_add(usize::from(new.created_at > cutoff));
-        let rank = |t: &Trace| t.stability.log2() - (now - t.last_recall as f64).max(0.0) / t.stability;
-        let ranked = |t: Trace| match self.checked_or_invalid(t) {
-            (true, c) => (rank(&c), c),
-            (false, raw) => (f64::NEG_INFINITY, raw),
-        };
-        // A band's index order (`last_recall`) is time-invariant, but the rank is not: within a
-        // band S differs by up to √2, so the head is only nearly the weakest. A band's
-        // window grows until no row beyond it can rank at or below the `excess`-th weakest
-        // found (rank grows with S and falls with elapsed time, and both are bounded by
-        // the band and the last row read) — or until those are all dead (strength ≤ 2⁻⁶⁴ s, so
-        // their order is immaterial) — or until BAND_CAP rows.
-        let cap = BAND_CAP.max(excess.saturating_add(BAND_DEPTH));
-        let read = |band: u8, created_by: i64, limit: usize| -> Result<Window> {
-            let raw = self.store.find(View::Band { band, created_by }, limit)?;
-            let last_dt = raw.last().map_or(0.0, |t| (now - t.last_recall as f64).max(0.0));
-            Ok(Window { more: raw.len() == limit, limit, last_dt, rows: raw.into_iter().map(ranked).collect() })
-        };
-        let heads = |created_by: i64| -> Result<Vec<(f64, Trace)>> {
-            let mut windows = (0..=u8::MAX).map(|b| read(b, created_by, excess.saturating_add(BAND_DEPTH))).collect::<Result<Vec<_>>>()?;
-            loop {
-                let weakest = if excess == 1 {
-                    let (mut count, mut min_r) = (0usize, f64::INFINITY);
-                    for r in windows.iter().flat_map(|w| w.rows.iter().map(|r| r.0)) {
-                        count += 1;
-                        if r.total_cmp(&min_r).is_lt() {
-                            min_r = r;
-                        }
-                    }
-                    if count == 0 {
-                        break;
-                    }
-                    min_r
-                } else {
-                    let mut ranks: Vec<f64> = windows.iter().flat_map(|w| w.rows.iter().map(|r| r.0)).collect();
-                    if ranks.len() < excess {
-                        break;
-                    }
-                    *ranks.select_nth_unstable_by(excess - 1, f64::total_cmp).1
-                };
-                if weakest <= DEAD {
-                    break;
-                }
-                let mut grew = false;
-                for (b, w) in windows.iter_mut().enumerate() {
-                    let s_lo = (b as f64 / 2.0).exp2().min(self.cfg.max_stability) * (1.0 - 1e-9);
-                    if w.more && w.limit < cap && s_lo.log2() - w.last_dt / s_lo <= weakest {
-                        *w = read(b as u8, created_by, (w.limit * 4).min(cap))?;
-                        grew = true;
-                    }
-                }
-                if !grew {
-                    break;
-                }
-            }
-            Ok(windows.into_iter().flat_map(|w| w.rows).collect())
-        };
-        let mut pool = if young <= self.cfg.capacity / 10 { heads(cutoff)? } else { Vec::new() };
-        if pool.len() < excess {
-            pool = heads(i64::MAX)?;
-            pool.push((rank(new), new.clone()));
-        }
-        pool.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
-        pool.truncate(excess);
-        Ok(pool.into_iter().map(|(_, t)| t).collect())
-    }
-
-    /// Retrieves up to `inject_n` traces relevant to `query` and packs them for prompt
-    /// injection. Injection is exposure, not use: each injected trace gets the retrieval
-    /// update at half its cue activation; [`Engram::cite`] completes it.
-    pub fn recall(&mut self, query: &str) -> Result<Recall> {
-        let now = self.now();
-        self.exposures.clear(); // a recall always ends the previous citation window
-        let recall = self.select(query, now)?;
-        let writes: Vec<Write<'_>> = recall.recalled.iter().map(|c| self.retrieved(&c.trace, now, 0.5 * self.activation(c.cosine))).collect();
-        self.commit(&writes)?;
-        for c in &recall.recalled {
-            self.exposures.insert(c.trace.id.clone(), Exposure { cosine: c.cosine, retrievability: c.retrievability });
-        }
-        Ok(recall)
-    }
-
-    /// What [`Engram::recall`] would inject, without strengthening anything (for
-    /// measurement and previews).
-    pub fn peek(&mut self, query: &str) -> Result<Recall> {
-        let now = self.now();
-        self.select(query, now)
-    }
-
-    /// What recall injects: the pool ([`Self::pool`]), diversified and packed.
-    fn select(&mut self, query: &str, now: f64) -> Result<Recall> {
-        let parts = cues(query, self.cfg.max_cues);
-        if parts.is_empty() || self.store.count(View::All)? == 0 {
-            return Ok(Recall::default()); // nothing to score: do not pay for an embedding
-        }
-        let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
-        let qs: Option<Vec<Vec<f32>>> = match self.embedder.embed_queries(&refs) {
-            Ok(raw) if raw.len() == parts.len() => raw.iter().map(|v| self.vector(v)).collect(),
-            _ => None, // offline, or it contradicted itself: nothing to cue with
-        };
-        let Some(qs) = qs else { return Ok(Recall::default()) };
-        if qs.iter().any(|q| q.len() != qs[0].len()) {
-            return Ok(Recall::default()); // an embedder whose dimension moved mid-call: nothing to compare
-        }
-        let pool = self.pool(&qs, now)?;
-        let order = self.mmr(&pool);
-        let mut pool: Vec<Option<Scored>> = pool.into_iter().map(Some).collect();
-        let mut out = Recall::default();
-        let mut used = 0;
-        for j in order {
-            let (t, score, cosine, retrievability) = pool[j].take().expect("mmr indices are distinct");
-            let line = format!("[{} {}] {}　《id:{}》\n", t.created_at, t.tz, t.text, t.id);
-            let cost = line.chars().count();
-            if !out.pack_text.is_empty() && used + cost > self.cfg.budget_chars {
-                continue;
-            }
-            out.pack_text.push_str(&line);
-            used += cost;
-            out.recalled.push(Recalled { trace: t, score, cosine, retrievability });
-        }
-        Ok(out)
-    }
-
-    /// The recall pool: every trace whose score clears the floor. A first pass asks each
-    /// cue for its `4 × inject_n` nearest; that usually proves no other trace could clear
-    /// the floor. Otherwise the floor it set is a lower bound of the final one (the top
-    /// score only grows with the candidates), so one more pass per cue, over every trace
-    /// at or above the cosine that floor needs, holds all the traces the final floor keeps.
-    fn pool(&self, qs: &[Vec<f32>], now: f64) -> Result<Vec<Scored>> {
-        let total = self.store.count(View::All)?;
-        // score = a(cos)·(α + (1−α)·R) ≤ a(cos): below this cosine no trace reaches min_score.
-        let min_cos = self.cfg.cosine_floor + self.cfg.min_score * (1.0 - self.cfg.cosine_floor);
-        let k = self.cfg.inject_n.saturating_mul(4);
-        let (scored, unseen_cos) = self.scored(qs, now, min_cos, k)?;
-        let floor = self.floor(&scored);
-        if unseen_cos == f64::NEG_INFINITY || self.activation(unseen_cos) < floor || k >= total {
-            return Ok(scored.into_iter().filter(|c| c.1 >= floor).collect());
-        }
-        let bound = self.cfg.cosine_floor + floor * (1.0 - self.cfg.cosine_floor) - 1e-9; // activation(bound) ≤ floor, rounding included
-        let (scored, _) = self.scored(qs, now, bound, total.max(k))?;
-        let floor = self.floor(&scored);
-        Ok(scored.into_iter().filter(|c| c.1 >= floor).collect())
-    }
-
-    /// The traces within the `k` nearest of some cue (cosine ≥ `min_cos`), scored by their
-    /// best cue, in id order — and the most a trace not returned could have: the cosine of
-    /// the k-th hit of a cue that returned `k` (`-∞` when none did).
-    fn scored(&self, qs: &[Vec<f32>], now: f64, min_cos: f64, k: usize) -> Result<(Vec<Scored>, f64)> {
-        if qs.len() == 1 {
-            let (hits, kth) = self.near(&qs[0], min_cos, k, None)?;
-            let mut scored: Vec<Scored> = hits
-                .into_iter()
-                .map(|h| {
-                    let rv = self.retrievability(&h.trace, now);
-                    let score = self.activation(h.cos) * (self.cfg.alpha + (1.0 - self.cfg.alpha) * rv);
-                    (h.trace, score, h.cos, rv)
-                })
-                .collect();
-            scored.sort_unstable_by(|a, b| a.0.id.cmp(&b.0.id));
-            return Ok((scored, kth.unwrap_or(f64::NEG_INFINITY)));
-        }
-        let mut seen: BTreeMap<String, Trace> = BTreeMap::new(); // id order = insertion order
-        let mut unseen_cos = f64::NEG_INFINITY;
-        for q in qs {
-            let (hits, kth) = self.near(q, min_cos, k, None)?;
-            if let Some(c) = kth {
-                unseen_cos = unseen_cos.max(c);
-            }
-            seen.extend(hits.into_iter().map(|h| (h.trace.id.clone(), h.trace)));
-        }
-        let scored = seen
-            .into_values()
-            .filter(|t| t.vector.len() == qs[0].len())
-            .map(|t| {
-                let cos = qs.iter().map(|q| dot(&t.vector, q).min(1.0)).fold(f64::NEG_INFINITY, f64::max); // vectors are finite (checked)
-                let rv = self.retrievability(&t, now);
-                let score = self.activation(cos) * (self.cfg.alpha + (1.0 - self.cfg.alpha) * rv);
-                (t, score, cos, rv)
-            })
+        let ids: Vec<u64> = self
+            .traces
+            .values()
+            .filter(|t| t.created_at <= cutoff && self.retrievability(t, now) < self.cfg.forget_below_r)
+            .map(|t| t.id)
             .collect();
-        Ok((scored, unseen_cos))
-    }
-
-    /// The score a candidate must reach: absolute, and relative to the best.
-    fn floor(&self, scored: &[Scored]) -> f64 {
-        let top = scored.iter().map(|c| c.1).fold(0.0, f64::max);
-        self.cfg.min_score.max(self.cfg.relative_score * top)
-    }
-
-    /// MMR over `pool` (trace, score, ..): `next = argmax[score − λ·max cos(m, selected)]`,
-    /// ties in pool order.
-    fn mmr(&self, pool: &[Scored]) -> Vec<usize> {
-        let mut max_sim = vec![0.0f64; pool.len()];
-        let mut alive = vec![true; pool.len()];
-        let mut selected = Vec::new();
-        while selected.len() < self.cfg.inject_n {
-            let best = (0..pool.len()).filter(|&i| alive[i]).fold(None, |b: Option<(usize, f64)>, i| {
-                let val = pool[i].1 - self.cfg.mmr_lambda * max_sim[i];
-                if b.is_none_or(|(_, v)| val > v) { Some((i, val)) } else { b }
-            });
-            let Some((b, _)) = best else { break };
-            selected.push(b);
-            alive[b] = false;
-            for i in (0..pool.len()).filter(|&i| alive[i]) {
-                max_sim[i] = max_sim[i].max(dot(&pool[i].0.vector, &pool[b].0.vector));
-            }
+        for &id in &ids {
+            self.remove_trace(id);
         }
-        selected
+        ids
     }
 
-    /// Marks the traces of the last recall cited in `reply` (as `《id:…》`) as actually
-    /// used: their stability rises to what full activation would have given. Returns
-    /// the ids affected.
-    pub fn cite(&mut self, reply: &str) -> Result<Vec<String>> {
-        let mut cited: Vec<(Trace, f64)> = Vec::new();
-        for id in cited_ids(reply) {
-            let Some(&c) = self.exposures.get(id) else { continue };
-            let Some(t) = self.memory(id)? else { continue };
-            if cited.iter().any(|(u, _)| u.id == t.id) {
-                continue; // a citation counts once
-            }
-            let gain = self.cfg.spacing_gain;
-            let partial = 1.0 + gain * 0.5 * self.activation(c.cosine) * (1.0 - c.retrievability);
-            let full = 1.0 + gain * (1.0 - c.retrievability);
-            let s = self.clamp_stability(t.stability * (full / partial));
-            cited.push((t, s));
-        }
-        let writes: Vec<Write<'_>> =
-            cited.iter().map(|(t, s)| Write::State { id: &t.id, last_recall: t.last_recall, stability: *s, consolidated: t.consolidated }).collect();
-        self.commit(&writes)?;
-        // Spent only once the write has landed: after a store error the citation can be retried.
-        for (t, _) in &cited {
-            self.exposures.remove(&t.id);
-        }
-        Ok(cited.into_iter().map(|(t, _)| t.id).collect())
-    }
+    /// Soft dual-tier + namespace-quota eviction (Why3 verified):
+    /// 1. Unconscious (`Implicit`) traces above `implicit_cap` are evicted first.
+    /// 2. When total `capacity` is exceeded, implicit traces and *decayed* explicit/invariant traces
+    ///    (`R(t) < explicit_decay_evict_r`) are eligible before healthy explicit/invariant traces;
+    ///    if capacity is still exceeded, even healthy explicit/invariant traces are evicted in strict
+    ///    log-strength order `log2(S) - dt/S`.
+    fn evict_soft_dual_tier(&mut self, just_inserted: u64, inserted_mode: EncodingMode, now: f64) -> Vec<u64> {
+        let mut evicted = Vec::new();
+        let cutoff = (now - self.cfg.grace_period) as i64;
 
-    /// Deletes the trace with `id` (never by meaning: that would take unrelated
-    /// neighbours with it). Returns the deleted trace.
-    pub fn forget(&mut self, id: &str) -> Result<Option<Trace>> {
-        // By id alone, so a row the engine cannot use (invalid id, empty text) can still be removed.
-        let Some(raw) = self.store.find(View::Id(id), 1)?.pop() else { return Ok(None) };
-        self.commit(&[Write::Remove(&raw.id)])?;
-        Ok(Some(self.checked(raw.clone()).unwrap_or(raw)))
-    }
+        let pick = |eng: &Self, only_implicit_or_decayed: bool, allow_young: bool, allow_healthy_invariant: bool| -> Option<u64> {
+            let mut best: Option<(u64, f64)> = None;
+            for t in eng.traces.values() {
+                if t.id == just_inserted && eng.traces.len() > 1 {
+                    continue;
+                }
+                let s = eng.clamp_stability(t.stability, t.perspective);
+                let r = retrievability_finite(s, t.last_recall, now);
+                let is_decayed_explicit = t.encoding == EncodingMode::Explicit && r < eng.cfg.explicit_decay_evict_r;
 
-    // ------------------------------------------------- reactivation candidates
-
-    /// Each (cue, own vector) pair's query vector: the cue's, or the trace's own vector
-    /// when it has no cue — and whether that is the query the pair asked for. The
-    /// distinct non-empty cues are embedded in one call; when it fails every cued pair
-    /// falls back to its own vector, and a missing or wrong-dimension result falls back
-    /// for its own pairs only. A fallback search cannot prove "reactivates nothing".
-    fn cue_vectors(&mut self, pairs: &[(&str, &[f32])]) -> Vec<(Vec<f32>, bool)> {
-        let mut slot: HashMap<&str, usize> = HashMap::new();
-        let mut distinct: Vec<&str> = Vec::new();
-        for &(cue, _) in pairs {
-            if !cue.is_empty() && !slot.contains_key(cue) {
-                slot.insert(cue, distinct.len());
-                distinct.push(cue);
+                if only_implicit_or_decayed && t.encoding != EncodingMode::Implicit && !is_decayed_explicit {
+                    continue;
+                }
+                if !only_implicit_or_decayed {
+                    let ns_c = *eng.ns_counts.get(&t.namespace).unwrap_or(&0);
+                    let quota = *eng.cfg.ns_quotas.get(&t.namespace).unwrap_or(&0);
+                    if ns_c <= quota && !is_decayed_explicit {
+                        continue;
+                    }
+                }
+                if !allow_young && t.created_at > cutoff {
+                    continue;
+                }
+                if !allow_healthy_invariant && t.kind == MemoryKind::Invariant && !is_decayed_explicit {
+                    continue;
+                }
+                let rank_key = log_strength(s, t.last_recall, now);
+                if best.is_none_or(|(bid, bs)| rank_key < bs || ((rank_key - bs).abs() < 1e-12 && t.id < bid)) {
+                    best = Some((t.id, rank_key));
+                }
             }
-        }
-        let embedded: Vec<Option<Vec<f32>>> = if distinct.is_empty() {
-            Vec::new()
-        } else {
-            match self.embedder.embed_queries(&distinct) {
-                Ok(raw) if raw.len() == distinct.len() => raw.iter().map(|v| self.vector(v)).collect(),
-                _ => Vec::new(), // offline, or a count that cannot be paired with the cues safely
-            }
+            best.map(|(id, _)| id)
         };
-        pairs
-            .iter()
-            .map(|&(cue, own)| match slot.get(cue).and_then(|&s| embedded.get(s).cloned().flatten()) {
-                Some(q) => (q, true),
-                None => (own.to_vec(), cue.is_empty() && !own.is_empty()),
-            })
-            .collect()
-    }
 
-    /// The older traces the cue `q` of `seed` reactivates, strongest first: cos ≥
-    /// θ_related and not stated after the seed (facts of the same second — one turn's
-    /// saves — are simultaneous), at most `dream_max_members − 1`.
-    fn candidates(&self, q: &[f32], seed: &Trace) -> Result<Vec<Trace>> {
-        let (hits, _) = self.near(q, self.cfg.theta_related, self.cfg.dream_max_members, Some(seed.created_at))?;
-        Ok(hits.into_iter().map(|h| h.trace).filter(|t| t.id != seed.id).take(self.cfg.dream_max_members - 1).collect())
-    }
-
-    // ------------------------------------------------------ sleep phase (§5)
-
-    /// The labile traces a dream of `budget` takes: at most 8·budget, first in first out
-    /// as a cycle — the ids after the cursor, then (wrapping) those up to it. Pages are
-    /// read until enough *usable* rows are found, so rows the engine can never use sit
-    /// in the queue without hiding the seeds behind them. FIFO needs no ranking, and the
-    /// cycle keeps a seed the LLM cannot judge from starving the queue.
-    fn seeds(&self, budget: usize) -> Result<Vec<Trace>> {
-        let model_id = self.embedder.model_id();
-        let want = SEEDS_PER_BUDGET.saturating_mul(budget);
-        let mut out: Vec<Trace> = Vec::new();
-        for wrapped in [false, true] {
-            if wrapped && self.cursor.is_empty() {
-                break; // the first pass already started at the beginning
-            }
-            let mut after = if wrapped { String::new() } else { self.cursor.clone() };
-            'pages: while out.len() < want {
-                // Pages never shrink below SEED_PAGE: a queue of unusable rows is read in
-                // a few finds, not one per row.
-                let asked = (want - out.len()).max(SEED_PAGE);
-                let page = self.store.find(View::Labile { model_id, after: &after }, asked)?;
-                let (full, last) = (page.len() == asked, page.last().map(|t| t.id.clone()));
-                for t in page {
-                    if wrapped && t.id > self.cursor {
-                        break 'pages;
-                    }
-                    out.extend(self.checked(t));
-                    if out.len() >= want {
-                        break 'pages;
-                    }
-                }
-                match last {
-                    Some(l) if full && l > after => after = l,
-                    _ => break,
-                }
-            }
+        while self.implicit_count > self.cfg.implicit_cap {
+            let victim = pick(self, true, false, false)
+                .or_else(|| pick(self, true, true, false))
+                .unwrap_or(just_inserted);
+            self.remove_trace(victim);
+            evicted.push(victim);
         }
-        out.truncate(want);
-        Ok(out)
-    }
 
-    /// The clusters the next [`Engram::dream`] would hand to the LLM (seed first),
-    /// without calling it. Clusters may overlap.
-    pub fn clusters(&mut self, budget: Option<usize>) -> Result<Vec<Vec<Trace>>> {
-        let seeds = self.seeds(budget.unwrap_or(self.cfg.dream_budget))?;
-        let qs = self.cue_vectors(&seeds.iter().map(|t| (t.cue.as_str(), t.vector.as_slice())).collect::<Vec<_>>());
-        let mut out = Vec::new();
-        for (seed, (q, _)) in seeds.into_iter().zip(&qs) {
-            let near = self.candidates(q, &seed)?;
-            if !near.is_empty() {
-                out.push(std::iter::once(seed).chain(near).collect());
-            }
-        }
-        Ok(out)
-    }
-
-    /// Offline consolidation — the only place traces are rewritten: re-index a batch of
-    /// stale traces, then up to `budget` LLM verdicts (keep / replace, one atomic write
-    /// each). Every report is its own undo record ([`Engram::undo`]), so once a verdict is
-    /// applied the dream no longer returns `Err`: a later failure (the store, the LLM, the
-    /// embedder) is the last report, an [`DreamAction::Error`] that changed nothing, and
-    /// ends the dream. Only a failure before any verdict (re-indexing) is an `Err`.
-    pub fn dream(&mut self, adjudicator: &mut dyn Adjudicator, budget: Option<usize>) -> Result<Vec<DreamReport>> {
-        let now = self.now();
-        let mut left = budget.unwrap_or(self.cfg.dream_budget).min(1 << 20);
-        self.reindex(REINDEX_BATCH.saturating_mul(left.max(1)))?;
-        let seeds = self.seeds(left)?;
-        // A seed's cue and vector never change during a dream, so every cue is embedded
-        // up front; candidates are still searched per seed, as each verdict rewrites
-        // what the next seed searches.
-        let qs = self.cue_vectors(&seeds.iter().map(|t| (t.cue.as_str(), t.vector.as_slice())).collect::<Vec<_>>());
-        let mut reports = Vec::new();
-        // Seeds that reactivate nothing are settled together in one write at the end: the
-        // flag changes no later search, and a lost write only repeats a cheap check.
-        let mut settled: Vec<Trace> = Vec::new();
-        for (seed, (q, cued)) in seeds.iter().zip(&qs) {
-            if left == 0 {
-                break;
-            }
-            self.cursor.clone_from(&seed.id);
-            let near = match self.memory(&seed.id).and_then(|s| Ok(match s.filter(|s| !s.consolidated) {
-                Some(s) => Some((self.candidates(q, &s)?, s)),
-                None => None,
-            })) {
-                Ok(Some(found)) => found,
-                Ok(None) => continue,
-                Err(e) => {
-                    reports.push(self.failure(std::slice::from_ref(seed), now, &e));
-                    break;
-                }
+        while self.traces.len() > self.cfg.capacity {
+            let victim = if inserted_mode == EncodingMode::Implicit {
+                pick(self, true, false, false)
+                    .or_else(|| pick(self, true, true, false))
+                    .or_else(|| pick(self, false, false, false))
+                    .or_else(|| pick(self, false, true, true))
+                    .unwrap_or(just_inserted)
+            } else {
+                pick(self, false, false, false)
+                    .or_else(|| pick(self, false, true, false))
+                    .or_else(|| pick(self, false, true, true))
+                    .unwrap_or(just_inserted)
             };
-            let (near, seed) = near;
-            if near.is_empty() {
-                if *cued {
-                    settled.push(seed);
-                } // else a fallback search proves nothing: the seed stays labile, behind the rest
+            self.remove_trace(victim);
+            evicted.push(victim);
+        }
+        evicted
+    }
+
+    pub fn recall(
+        &mut self,
+        namespace: &str,
+        query: &str,
+        query_vec_f32: &[f32],
+        now: f64,
+        historical: bool,
+    ) -> Recall {
+        self.recall_filtered(namespace, query, query_vec_f32, now, historical, |_| true)
+    }
+
+    pub fn recall_filtered<P>(
+        &mut self,
+        namespace: &str,
+        query: &str,
+        query_vec_f32: &[f32],
+        now: f64,
+        historical: bool,
+        predicate: P,
+    ) -> Recall
+    where
+        P: Fn(&Trace) -> bool,
+    {
+        self.exposures.clear();
+        let res = self.peek_filtered(namespace, query, query_vec_f32, now, historical, predicate);
+        for item in &res.items {
+            if let Some(t) = self.traces.get(&item.id).cloned() {
+                let act = item.score.clamp(0.0, 1.0);
+                let new_s = self.clamp_stability(
+                    t.stability * (1.0 + self.cfg.spacing_gain * 0.5 * act * (1.0 - item.retrievability)),
+                    t.perspective,
+                );
+                if let Some(tm) = self.traces.get_mut(&item.id) {
+                    tm.stability = new_s;
+                    tm.last_recall = now as i64;
+                }
+                self.exposures.insert(item.id, Exposure { activation: act, retrievability: item.retrievability });
+            }
+        }
+        res
+    }
+
+    pub fn peek(
+        &self,
+        namespace: &str,
+        query: &str,
+        query_vec_f32: &[f32],
+        now: f64,
+        historical: bool,
+    ) -> Recall {
+        self.peek_filtered(namespace, query, query_vec_f32, now, historical, |_| true)
+    }
+
+    pub fn peek_filtered<P>(
+        &self,
+        namespace: &str,
+        query: &str,
+        query_vec_f32: &[f32],
+        now: f64,
+        historical: bool,
+        predicate: P,
+    ) -> Recall
+    where
+        P: Fn(&Trace) -> bool,
+    {
+        if self.traces.is_empty() {
+            return Recall::default();
+        }
+        let qvec = QuantVec::from_f32(query_vec_f32);
+        let bm25 = self.index.search_bm25(query);
+        let q_ents = extract_entities(query, &[]);
+
+        let raw_dense = self.slab.top_k_exact(&qvec, 64);
+        let cos_top = raw_dense.first().map_or(1.0, |x| x.1);
+        let cos_bg = raw_dense.last().map_or(self.cfg.cosine_floor, |x| x.1.max(self.cfg.cosine_floor));
+        let span = (cos_top - cos_bg).max(0.05);
+        let contrastive = |cos: f64| -> f64 {
+            if !cos.is_finite() { 0.0 } else { ((cos.min(1.0) - cos_bg) / span).clamp(0.0, 1.0) }
+        };
+
+        let mut base_map: HashMap<u64, (f64, f64)> = HashMap::with_capacity(128);
+        for &(id, cos) in &raw_dense {
+            let dc = contrastive(cos);
+            let l = *bm25.get(&id).unwrap_or(&0.0);
+            base_map.insert(id, (dc, l));
+        }
+        if !bm25.is_empty() {
+            let mut lex_top: Vec<(u64, f64)> = bm25.iter().map(|(&id, &l)| (id, l)).collect();
+            let lk = 64.min(lex_top.len());
+            if lex_top.len() > lk {
+                lex_top.select_nth_unstable_by(lk - 1, |a, b| b.1.total_cmp(&a.1));
+                lex_top.truncate(lk);
+            }
+            for (id, l) in lex_top {
+                base_map.entry(id).or_insert_with(|| (contrastive(self.slab.dot_id(id, &qvec)), l));
+            }
+        }
+        let mut base_scores: Vec<(u64, f64, f64)> = base_map.into_iter().map(|(id, (dc, l))| (id, dc, l)).collect();
+        base_scores.sort_unstable_by(|a, b| {
+            (self.cfg.w_dense * b.1 + self.cfg.w_lexical * b.2)
+                .total_cmp(&(self.cfg.w_dense * a.1 + self.cfg.w_lexical * a.2))
+        });
+        let dense_map: HashMap<u64, f64> = base_scores.iter().map(|&(id, dc, _)| (id, dc)).collect();
+        let seeds: Vec<(u64, f64)> = base_scores
+            .iter()
+            .take(8)
+            .map(|&(id, dc, l)| (id, (self.cfg.w_dense * dc + self.cfg.w_lexical * l).clamp(0.0, 1.0)))
+            .collect();
+        let graph_act = self.index.spread_graph(&q_ents, &seeds);
+
+        let mut candidates: Vec<Recalled> = Vec::new();
+        let mut seen: HashSet<u64> = HashSet::new();
+        for id in base_scores.iter().map(|x| x.0).chain(graph_act.keys().copied()) {
+            if !seen.insert(id) {
                 continue;
             }
-            left -= 1;
-            let cluster: Vec<Trace> = std::iter::once(seed).chain(near).collect();
-            let report = self.adjudicate(adjudicator, cluster, now); // an error leaves the seed labile
-            let stored = report.stored_error;
-            reports.push(report.report);
-            if stored {
-                return Ok(reports); // the store is failing: stop, keep what was applied
+            let Some(t) = self.traces.get(&id) else { continue };
+            if !predicate(t) {
+                continue;
+            }
+            let r = self.retrievability(t, now);
+            if !historical && self.cfg.forget_below_r > 0.0 && r < self.cfg.forget_below_r {
+                continue;
+            }
+            let d = match dense_map.get(&id) {
+                Some(&v) => v,
+                None => contrastive(self.slab.dot_id(id, &qvec)),
+            };
+            let l = *bm25.get(&id).unwrap_or(&0.0);
+            let g = *graph_act.get(&id).unwrap_or(&0.0);
+            let rel = (self.cfg.w_dense * d + self.cfg.w_lexical * l + self.cfg.w_graph * g).clamp(0.0, 1.0);
+            let ns_w = if namespace.is_empty() || t.namespace == namespace || t.namespace == "global" {
+                1.0
+            } else {
+                self.cfg.cross_ns_weight
+            };
+            let is_superseded = !historical && self.superseded_by.get(&id).is_some_and(|s| !s.is_empty());
+            let damp = if is_superseded { self.cfg.conflict_damp } else { 1.0 };
+            let persp_w = self.cfg.perspective_weights[t.perspective as usize];
+            let score = rel * ns_w * persp_w * (self.cfg.alpha + (1.0 - self.cfg.alpha) * r) * damp;
+            if score >= self.cfg.min_score {
+                candidates.push(Recalled {
+                    id,
+                    namespace: t.namespace.clone(),
+                    perspective: t.perspective,
+                    encoding: t.encoding,
+                    kind: t.kind,
+                    text: t.text.clone(),
+                    score,
+                    dense: d,
+                    lexical: l,
+                    graph: g,
+                    retrievability: r,
+                    damped: is_superseded,
+                });
             }
         }
-        // A lost settle write only repeats a cheap check at the next dream: never an error.
-        let writes: Vec<Write<'_>> =
-            settled.iter().map(|t| Write::State { id: &t.id, last_recall: t.last_recall, stability: t.stability, consolidated: true }).collect();
-        if let Err(e) = self.commit(&writes) {
-            reports.push(DreamReport { action: DreamAction::Error, before: Vec::new(), absorbed: Vec::new(), after: Vec::new(), error: Some(e.to_string()) });
-        }
-        Ok(reports)
+        select_mmr_pack(&self.cfg, candidates, |a, b| self.slab.dot_ids(a, b))
     }
 
-    /// Consolidate a selected seed without walking the FIFO queue or re-indexing
-    /// unrelated traces. The normal dream cursor remains unchanged.
-    pub fn dream_seed(&mut self, seed_id: &str, adjudicator: &mut dyn Adjudicator) -> Result<Vec<DreamReport>> {
-        let seed = match self.memory(seed_id)?.filter(|s| !s.consolidated && s.model_id == self.embedder.model_id()) {
-            Some(s) if !s.vector.is_empty() => s,
-            _ => return Ok(Vec::new()),
-        };
-        let now = self.now();
-        let (q, cued) = self.cue_vectors(&[(&seed.cue, &seed.vector)]).remove(0);
-        let near = self.candidates(&q, &seed)?;
-        if near.is_empty() {
-            if cued {
-                self.commit(&[Write::State { id: &seed.id, last_recall: seed.last_recall, stability: seed.stability, consolidated: true }])?;
-            }
-            return Ok(Vec::new());
-        }
-        let cluster = std::iter::once(seed).chain(near).collect();
-        Ok(vec![self.adjudicate(adjudicator, cluster, now).report])
-    }
-
-    /// Bounded FIFO seeds and batched cue queries, for incremental async previews.
-    pub fn cluster_queries(&mut self, budget: Option<usize>) -> Result<Vec<(String, Vec<f32>)>> {
-        let seeds = self.seeds(budget.unwrap_or(self.cfg.dream_budget))?;
-        let qs = self.cue_vectors(&seeds.iter().map(|s| (s.cue.as_str(), s.vector.as_slice())).collect::<Vec<_>>());
-        Ok(seeds.into_iter().zip(qs).map(|(s, (q, _))| (s.id, q)).collect())
-    }
-
-    /// Preview one seed with a query from `cluster_queries`, preserving the FIFO cursor.
-    pub fn cluster_seed(&self, seed_id: &str, query: &[f32]) -> Result<Vec<Trace>> {
-        if !self.sound(query) {
-            return Ok(Vec::new());
-        }
-        let seed = match self.memory(seed_id)?.filter(|s| !s.consolidated && s.model_id == self.embedder.model_id()) {
-            Some(s) if !s.vector.is_empty() => s,
-            _ => return Ok(Vec::new()),
-        };
-        let near = self.candidates(query, &seed)?;
-        Ok(if near.is_empty() { Vec::new() } else { std::iter::once(seed).chain(near).collect() })
-    }
-
-    /// One trace as a dream request member.
-    fn member(&self, t: &Trace, now: f64) -> DreamMember {
-        DreamMember {
-            id: t.id.clone(),
-            text: t.text.clone(),
-            local_time: fmt_local(t.created_at, &t.tz),
-            timezone: t.tz.clone(),
-            retrievability: (self.retrievability(t, now) * 100.0).round() / 100.0,
-        }
-    }
-
-    /// The report of a cluster that failed before anything was written.
-    fn failure(&self, cluster: &[Trace], now: f64, e: &crate::Error) -> DreamReport {
-        let before = cluster.iter().map(|t| self.member(t, now)).collect();
-        DreamReport { action: DreamAction::Error, before, absorbed: Vec::new(), after: Vec::new(), error: Some(e.to_string()) }
-    }
-
-    /// Reverses a dream's verdicts, newest first: a later verdict may have absorbed an
-    /// earlier gist, so only the reverse order restores the traces exactly.
-    pub fn undo_all(&mut self, reports: &[DreamReport]) -> Result<()> {
-        reports.iter().rev().try_for_each(|r| self.undo(r))
-    }
-
-    /// Reverses one dream verdict (several, newest first: [`Engram::undo_all`]): a replace removes its gists and restores what it
-    /// absorbed (as it was then; later strengthening of the gists is lost), a keep makes
-    /// the seed labile again. Restored traces count against the capacity at the next write.
-    pub fn undo(&mut self, report: &DreamReport) -> Result<()> {
-        match report.action {
-            DreamAction::Replace => {
-                let mut writes: Vec<Write<'_>> = report.after.iter().map(|g| Write::Remove(&g.id)).collect();
-                writes.extend(report.absorbed.iter().map(Write::Insert));
-                self.commit(&writes)
-            }
-            DreamAction::Keep => match report.before.first() {
-                Some(seed) => match self.memory(&seed.id)? {
-                    Some(t) => self.commit(&[Write::State { id: &t.id, last_recall: t.last_recall, stability: t.stability, consolidated: false }]),
-                    None => Ok(()),
-                },
-                None => Ok(()),
-            },
-            DreamAction::Error => Ok(()),
-        }
-    }
-
-    /// One cluster's verdict, applied in one atomic write. Never fails: a failure is an
-    /// `Error` report that changed nothing (`stored_error` when the store refused the write).
-    fn adjudicate(&mut self, adjudicator: &mut dyn Adjudicator, cluster: Vec<Trace>, now: f64) -> Adjudicated {
-        let request = DreamRequest { current_time: self.local_at(now), members: cluster.iter().map(|t| self.member(t, now)).collect() };
-        let report = |action, absorbed, after, error| DreamReport { action, before: request.members.clone(), absorbed, after, error };
-        // The embedder call inside gists() is as fallible as the LLM: both leave the seed labile.
-        let verdict = adjudicator.adjudicate(&request).and_then(|d| self.verdict(d, cluster, now));
-        let (absorbed, gists) = match verdict {
-            Ok(v) => v,
-            Err(e) => return Adjudicated { report: report(DreamAction::Error, Vec::new(), Vec::new(), Some(e.to_string())), stored_error: false },
-        };
-        let written = if gists.is_empty() {
-            let s = &absorbed[0];
-            self.commit(&[Write::State { id: &s.id, last_recall: s.last_recall, stability: s.stability, consolidated: true }])
-        } else {
-            let mut writes: Vec<Write<'_>> = absorbed.iter().map(|t| Write::Remove(&t.id)).collect();
-            writes.extend(gists.iter().map(Write::Insert));
-            self.commit(&writes)
-        };
-        let applied = match written {
-            Err(e) => report(DreamAction::Error, Vec::new(), Vec::new(), Some(e.to_string())),
-            Ok(()) if gists.is_empty() => report(DreamAction::Keep, Vec::new(), Vec::new(), None),
-            Ok(()) => report(DreamAction::Replace, absorbed, gists, None),
-        };
-        Adjudicated { stored_error: applied.error.is_some(), report: applied }
-    }
-
-    /// The absorbed traces (the seed and the candidates the verdict names) and their
-    /// gists — no gists means keep. A replace whose every text cleans to nothing is an
-    /// error, not a keep: silence never settles a seed.
-    fn verdict(&mut self, d: DreamDecision, cluster: Vec<Trace>, now: f64) -> Result<(Vec<Trace>, Vec<Trace>)> {
-        let mut texts: Vec<String> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        for t in &d.memories {
-            let c = clean_text(t, self.cfg.text_max);
-            if !c.is_empty() && seen.insert(c.clone()) {
-                texts.push(c);
+    pub fn cite(&mut self, ids: &[u64]) -> Vec<u64> {
+        let mut boosted = Vec::new();
+        for &id in ids {
+            let Some(exp) = self.exposures.remove(&id) else { continue };
+            if let Some(t) = self.traces.get(&id).cloned() {
+                let partial = 1.0 + self.cfg.spacing_gain * 0.5 * exp.activation * (1.0 - exp.retrievability);
+                let full = 1.0 + self.cfg.spacing_gain * (1.0 - exp.retrievability);
+                let new_s = self.clamp_stability(t.stability * (full / partial), t.perspective);
+                if let Some(tm) = self.traces.get_mut(&id) {
+                    tm.stability = new_s;
+                }
+                boosted.push(id);
             }
         }
-        if texts.is_empty() && !d.memories.is_empty() {
-            return Err("the verdict's memories are empty after cleaning".into());
-        }
-        let picked: HashSet<&str> = d.absorbed_ids.iter().map(String::as_str).collect();
-        let absorbed: Vec<Trace> = cluster.into_iter().enumerate().filter(|(i, t)| *i == 0 || picked.contains(t.id.as_str())).map(|(_, t)| t).collect();
-        let gists = if texts.len() > absorbed.len() { Vec::new() } else { self.gists(&texts, &absorbed, now)? };
-        Ok((absorbed, gists))
+        boosted
     }
 
-    /// Replacement traces, or none when any text is unrelated to every absorbed member
-    /// (confabulation guard). A gist inherits the strongest member's stability plus
-    /// the *live* evidence of the others (`max S_i + Σ strength_i`, capped) and keeps
-    /// the cluster's total strength (`R = Σ strength_i / S`, encoded into
-    /// `last_recall`). It was stated when its newest member (the seed) was, so a later
-    /// update still reaches it as an older candidate.
-    fn gists(&mut self, texts: &[String], absorbed: &[Trace], now: f64) -> Result<Vec<Trace>> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
+    /// Returns candidate clusters (each a `Vec<Trace>` sharing `(namespace, perspective)`) for interactive
+    /// or batch `dream()` adjudication (Phase 1 labile + Phase 2 dense schedule/topic clusters).
+    pub fn clusters(&self, budget: usize) -> Vec<Vec<Trace>> {
+        let mut out = Vec::new();
+        let mut visited: HashSet<u64> = HashSet::new();
+
+        // Phase 1: labile (!consolidated) seeds in FIFO order
+        let mut labile: Vec<u64> = self.traces.values().filter(|t| !t.consolidated).map(|t| t.id).collect();
+        labile.sort_unstable();
+        for seed_id in labile {
+            if out.len() >= budget {
+                return out;
+            }
+            if !visited.insert(seed_id) {
+                continue;
+            }
+            let Some(seed) = self.traces.get(&seed_id).cloned() else { continue };
+            let Some(seed_q) = self.slab.get_quant(seed_id) else { continue };
+            let mut related = self.find_cluster_members(&seed, &seed_q, &visited, true);
+            if related.is_empty() {
+                continue;
+            }
+            related.truncate(7);
+            let mut cluster = Vec::with_capacity(1 + related.len());
+            cluster.push(seed);
+            for (_, t) in related {
+                visited.insert(t.id);
+                cluster.push(t);
+            }
+            out.push(cluster);
         }
-        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-        let raw = self.embedder.embed_documents(&refs)?;
-        if raw.len() != texts.len() {
-            return Err("embedder returned the wrong number of gist vectors".into());
-        }
-        let vectors = raw.iter().map(|v| self.vector(v).ok_or("embedder dimension mismatch")).collect::<std::result::Result<Vec<_>, _>>()?;
-        for g in &vectors {
-            let best = absorbed.iter().filter(|t| t.vector.len() == g.len()).map(|t| dot(&t.vector, g)).fold(f64::NEG_INFINITY, f64::max);
-            if best < self.cfg.gist_min_cosine {
-                return Ok(Vec::new());
+
+        // Phase 2: dense same-(namespace, perspective) fragment clusters
+        let min_c = self.cfg.dream_cluster_min_size;
+        if min_c >= 2 && out.len() < budget {
+            let mut all_ids: Vec<u64> = self.traces.keys().copied().collect();
+            all_ids.sort_unstable_by(|a, b| b.cmp(a));
+            for seed_id in all_ids {
+                if out.len() >= budget {
+                    break;
+                }
+                if !visited.insert(seed_id) {
+                    continue;
+                }
+                let Some(seed) = self.traces.get(&seed_id).cloned() else { continue };
+                let Some(seed_q) = self.slab.get_quant(seed_id) else { continue };
+                let mut related = self.find_cluster_members(&seed, &seed_q, &visited, false);
+                if 1 + related.len() < min_c {
+                    continue;
+                }
+                related.truncate(7);
+                let mut cluster = Vec::with_capacity(1 + related.len());
+                cluster.push(seed);
+                for (_, t) in related {
+                    visited.insert(t.id);
+                    cluster.push(t);
+                }
+                out.push(cluster);
             }
         }
-        let (strongest_idx, strongest) = absorbed.iter().enumerate().reduce(|a, b| if a.1.stability >= b.1.stability { a } else { b }).expect("seed");
-        let others_sr: f64 = absorbed.iter().enumerate().filter(|&(i, _)| i != strongest_idx).map(|(_, t)| self.strength(t, now)).sum();
-        let sum_sr = others_sr + self.strength(strongest, now);
-        let stability = self.clamp_stability(strongest.stability + others_sr);
-        let r = (sum_sr / stability).min(1.0);
-        let elapsed = if r > 0.0 { (-r.log2()).min(64.0) } else { 64.0 }; // half-lives already elapsed
-        let last_recall = (now as i64).saturating_sub((stability * elapsed).round() as i64);
-        let newest = absorbed.iter().reduce(|a, b| if b.created_at > a.created_at { b } else { a }).expect("seed");
-        let model_id = self.embedder.model_id().to_owned();
-        let mut ids: Vec<String> = Vec::with_capacity(texts.len());
-        for text in texts {
-            let id = self.new_id((now * 1000.0) as i64, text, &ids)?;
-            ids.push(id);
+        out
+    }
+
+    fn find_cluster_members(
+        &self,
+        seed: &Trace,
+        seed_q: &QuantVec,
+        visited: &HashSet<u64>,
+        older_only: bool,
+    ) -> Vec<(f64, Trace)> {
+        let mut related = Vec::new();
+        for (slot, &oid) in self.slab.ids.iter().enumerate() {
+            if oid == seed.id || visited.contains(&oid) {
+                continue;
+            }
+            let Some(ot) = self.traces.get(&oid) else { continue };
+            if ot.namespace != seed.namespace || ot.perspective != seed.perspective {
+                continue;
+            }
+            if older_only && ot.created_at > seed.created_at {
+                continue;
+            }
+            let cos = self.slab.dot_at(slot, seed_q);
+            if cos >= self.cfg.dream_cluster_cos {
+                related.push((cos, ot.clone()));
+            }
         }
-        Ok(texts
+        related.sort_by(|a, b| b.0.total_cmp(&a.0));
+        related
+    }
+
+    /// Formats a cluster as a `DreamRequest` for an LLM adjudicator.
+    pub fn build_dream_request(&self, cluster: &[Trace], now: f64) -> DreamRequest {
+        DreamRequest {
+            current_time: fmt_local(now as i64, &self.default_tz),
+            members: cluster
+                .iter()
+                .map(|t| DreamMember {
+                    id: t.id.to_string(),
+                    namespace: t.namespace.clone(),
+                    perspective: t.perspective.tag().to_owned(),
+                    text: t.text.clone(),
+                    local_time: fmt_local(t.created_at, &t.tz),
+                    timezone: t.tz.clone(),
+                    retrievability: self.retrievability(t, now),
+                })
+                .collect(),
+        }
+    }
+
+    /// Applies one verified consolidation batch with confabulation guard & exact Undo record.
+    pub fn apply_consolidation(
+        &mut self,
+        absorbed_ids: &[u64],
+        gists: &[(String, Vec<f32>)],
+        now: f64,
+    ) -> Result<ConsolidationReport, String> {
+        let unique: HashSet<u64> = absorbed_ids.iter().copied().collect();
+        if unique.len() != absorbed_ids.len() || absorbed_ids.is_empty() {
+            return Err("absorbed_ids must be non-empty and unique".into());
+        }
+        let mut absorbed_meta = Vec::with_capacity(absorbed_ids.len());
+        let mut absorbed_vecs = Vec::with_capacity(absorbed_ids.len());
+        for &id in absorbed_ids {
+            let t = self.traces.get(&id).ok_or_else(|| format!("missing trace {id}"))?.clone();
+            let q = self.slab.get_quant(id).ok_or_else(|| format!("missing vector {id}"))?;
+            absorbed_meta.push(t);
+            absorbed_vecs.push(q);
+        }
+        let ns = absorbed_meta[0].namespace.clone();
+        let persp = absorbed_meta[0].perspective;
+        if absorbed_meta.iter().any(|t| t.namespace != ns || t.perspective != persp) {
+            return Err("consolidation batch must share namespace and perspective".into());
+        }
+        let qgists: Vec<(String, QuantVec)> = gists
             .iter()
-            .zip(vectors)
-            .zip(ids)
-            .map(|((text, vector), id)| Trace {
+            .map(|(s, v)| (clean_text(s, self.cfg.text_max), QuantVec::from_f32(v)))
+            .collect();
+        for (_, qg) in &qgists {
+            let best = absorbed_vecs.iter().map(|q| q.dot(qg)).fold(f64::NEG_INFINITY, f64::max);
+            if best < self.cfg.gist_min_cosine {
+                return Err(format!("confabulation guard rejected gist (max cos {best:.3})"));
+            }
+        }
+        let max_s = absorbed_meta.iter().map(|t| t.stability).fold(1.0f64, f64::max);
+        let newest = absorbed_meta.iter().max_by_key(|t| t.created_at).unwrap().clone();
+        let kind = if absorbed_meta.iter().any(|t| t.kind == MemoryKind::Invariant) {
+            MemoryKind::Invariant
+        } else if matches!(persp, Perspective::Thought | Perspective::Affect) {
+            MemoryKind::Episodic
+        } else {
+            MemoryKind::Semantic
+        };
+        let mut absorbed_full = Vec::with_capacity(absorbed_ids.len());
+        let mut incoming_supersedes = Vec::new();
+        for &id in absorbed_ids {
+            if let Some((t, q, inc)) = self.remove_trace(id) {
+                for src in inc {
+                    incoming_supersedes.push((src, id));
+                }
+                absorbed_full.push((t, q));
+            }
+        }
+        let mut gist_ids = Vec::with_capacity(qgists.len());
+        for (text, qvec) in qgists {
+            let id = self.next_id;
+            self.next_id += 1;
+            let ents = extract_entities(&text, &[]);
+            let trace = Trace {
                 id,
-                text: text.clone(),
+                namespace: ns.clone(),
+                text,
+                perspective: persp,
+                encoding: EncodingMode::Explicit,
+                kind,
                 created_at: newest.created_at,
                 tz: newest.tz.clone(),
-                last_recall,
-                stability,
+                last_recall: now as i64,
+                stability: self.clamp_stability(max_s * 1.2, persp),
                 consolidated: true,
-                cue: newest.cue.clone(),
-                model_id: model_id.clone(),
-                vector,
+                entities: ents,
+                supersedes: None,
+                model_id: newest.model_id.clone(),
+            };
+            self.insert_trace(trace, &qvec);
+            gist_ids.push(id);
+        }
+        if let Some(&last_g) = gist_ids.last() {
+            self.evict_soft_dual_tier(last_g, EncodingMode::Explicit, now);
+        }
+        Ok(ConsolidationReport {
+            action: DreamAction::Replace,
+            absorbed: absorbed_full,
+            incoming_supersedes,
+            gists: gist_ids,
+            error: None,
+        })
+    }
+
+    /// Exact reversible Undo restoring traces, Int8 vectors, and incoming supersede edges.
+    pub fn undo(&mut self, report: &ConsolidationReport) {
+        for &gid in &report.gists {
+            self.remove_trace(gid);
+        }
+        for (old, qvec) in &report.absorbed {
+            self.insert_trace(old.clone(), qvec);
+        }
+        for &(src, dst) in &report.incoming_supersedes {
+            if self.traces.contains_key(&src) && self.traces.contains_key(&dst) {
+                self.superseded_by.entry(dst).or_default().insert(src);
+            }
+        }
+    }
+
+    pub fn undo_all(&mut self, reports: &[ConsolidationReport]) {
+        for r in reports.iter().rev() {
+            self.undo(r);
+        }
+    }
+
+    /// Runs offline consolidation (Phase 1 labile + Phase 2 dense topic/schedule clusters) + natural decay pruning.
+    pub fn dream<F>(&mut self, mut adjudicator: F, budget: usize, now: f64) -> Vec<ConsolidationReport>
+    where
+        F: FnMut(&[Trace]) -> Option<Vec<(String, Vec<f32>)>>,
+    {
+        self.prune_decayed(now);
+        let clusters = self.clusters(budget);
+        let mut reports = Vec::new();
+        for cluster in clusters {
+            if cluster.iter().any(|t| !self.traces.contains_key(&t.id)) {
+                continue;
+            }
+            let seed_id = cluster[0].id;
+            match adjudicator(&cluster) {
+                Some(gists) if !gists.is_empty() => {
+                    let ids: Vec<u64> = cluster.iter().map(|t| t.id).collect();
+                    match self.apply_consolidation(&ids, &gists, now) {
+                        Ok(rep) => reports.push(rep),
+                        Err(e) => reports.push(ConsolidationReport {
+                            action: DreamAction::Error,
+                            absorbed: Vec::new(),
+                            incoming_supersedes: Vec::new(),
+                            gists: Vec::new(),
+                            error: Some(e),
+                        }),
+                    }
+                }
+                _ => {
+                    if let Some(t) = self.traces.get_mut(&seed_id) {
+                        t.consolidated = true;
+                    }
+                    reports.push(ConsolidationReport {
+                        action: DreamAction::Keep,
+                        absorbed: Vec::new(),
+                        incoming_supersedes: Vec::new(),
+                        gists: Vec::new(),
+                        error: None,
+                    });
+                }
+            }
+        }
+        reports
+    }
+
+    /// Applies an interactive `DreamDecision` to one specific cluster (used by `log10-agent` `/memory-dream`).
+    pub fn apply_dream_decision<E>(
+        &mut self,
+        cluster_ids: &[u64],
+        decision: &DreamDecision,
+        mut embed: E,
+        now: f64,
+    ) -> Result<ConsolidationReport, String>
+    where
+        E: FnMut(&[&str]) -> Result<Vec<Vec<f32>>, String>,
+    {
+        if decision.is_keep() {
+            if let Some(&seed) = cluster_ids.first()
+                && let Some(t) = self.traces.get_mut(&seed)
+            {
+                t.consolidated = true;
+            }
+            return Ok(ConsolidationReport {
+                action: DreamAction::Keep,
+                absorbed: Vec::new(),
+                incoming_supersedes: Vec::new(),
+                gists: Vec::new(),
+                error: None,
+            });
+        }
+        let target_ids: Vec<u64> = if decision.absorbed_ids.is_empty() {
+            cluster_ids.to_vec()
+        } else {
+            decision
+                .absorbed_ids
+                .iter()
+                .filter_map(|s| s.parse::<u64>().ok())
+                .filter(|id| cluster_ids.contains(id))
+                .collect()
+        };
+        let target_ids = if target_ids.is_empty() { cluster_ids.to_vec() } else { target_ids };
+        let refs: Vec<&str> = decision.memories.iter().map(String::as_str).collect();
+        let vecs = embed(&refs)?;
+        if vecs.len() != decision.memories.len() {
+            return Err("embedder returned wrong vector count".into());
+        }
+        let gists: Vec<(String, Vec<f32>)> = decision.memories.iter().cloned().zip(vecs).collect();
+        self.apply_consolidation(&target_ids, &gists, now)
+    }
+
+    pub fn approx_ram_bytes(&self) -> usize {
+        let meta: usize = self
+            .traces
+            .values()
+            .map(|t| {
+                std::mem::size_of::<Trace>()
+                    + t.namespace.len()
+                    + t.text.len()
+                    + t.tz.len()
+                    + t.model_id.len()
+                    + t.entities.len() * 24
             })
-            .collect())
+            .sum();
+        meta + self.slab.approx_ram_bytes() + self.index.approx_ram_bytes()
     }
 }
 
-/// The ids quoted as `《id:…》` in `text`, in order.
-fn cited_ids(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find("《id:") {
-        let after = &rest[start + "《id:".len()..];
-        match after.find(['》', '《']) {
-            Some(0) => rest = after,
-            // A new opener before any closer: the earlier one was stray.
-            Some(end) if after[end..].starts_with('《') => rest = &after[end..],
-            Some(end) => {
-                out.push(&after[..end]);
-                rest = &after[end + '》'.len_utf8()..];
-            }
-            None => break,
+/// Shared MMR diversity selector + character-budget pack formatter (used by both `Engram` and `EngramStore`).
+pub(crate) fn select_mmr_pack<F>(cfg: &Config, mut candidates: Vec<Recalled>, mut sim_fn: F) -> Recall
+where
+    F: FnMut(u64, u64) -> f64,
+{
+    if candidates.is_empty() {
+        return Recall::default();
+    }
+    let top = candidates.iter().map(|c| c.score).fold(0.0f64, f64::max);
+    let floor = cfg.min_score.max(cfg.relative_score * top);
+    candidates.retain(|c| c.score >= floor);
+
+    let mut alive = vec![true; candidates.len()];
+    let mut max_sim = vec![0.0f64; candidates.len()];
+    let mut selected: Vec<Recalled> = Vec::new();
+    let mut ta_used = 0usize;
+    while selected.len() < cfg.inject_n {
+        let best = (0..candidates.len())
+            .filter(|&i| {
+                alive[i]
+                    && (!matches!(candidates[i].perspective, Perspective::Thought | Perspective::Affect)
+                        || ta_used < cfg.max_thought_affect_per_recall)
+            })
+            .fold(None, |b: Option<(usize, f64)>, i| {
+                let val = candidates[i].score - cfg.mmr_lambda * max_sim[i];
+                if b.is_none_or(|(_, v)| val > v) { Some((i, val)) } else { b }
+            });
+        let Some((b, _)) = best else { break };
+        alive[b] = false;
+        if matches!(candidates[b].perspective, Perspective::Thought | Perspective::Affect) {
+            ta_used += 1;
         }
+        let bid = candidates[b].id;
+        for i in (0..candidates.len()).filter(|&i| alive[i]) {
+            max_sim[i] = max_sim[i].max(sim_fn(candidates[i].id, bid));
+        }
+        selected.push(candidates[b].clone());
+    }
+
+    let mut out = Recall::default();
+    let mut used = 0usize;
+    for item in selected {
+        let line = format!("[{}|{} #{}] {}\n", item.namespace, item.perspective.tag(), item.id, item.text);
+        let cost = line.chars().count();
+        if !out.pack_text.is_empty() && used + cost > cfg.budget_chars {
+            continue;
+        }
+        out.pack_text.push_str(&line);
+        used += cost;
+        out.items.push(item);
     }
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::Store;
+pub fn normalize_ns(ns: &str) -> &str {
+    let t = ns.trim();
+    if t.is_empty() { "general" } else { t }
+}
 
-    #[test]
-    fn citations_are_parsed_in_order() {
-        assert_eq!(cited_ids("a《id:X1》 b 《id:》《id:Y2》《id:Z"), ["X1", "Y2"]);
-        assert_eq!(cited_ids("《id:《id:X》"), ["X"]);
+pub fn hash_ns_text(ns: &str, text: &str) -> u64 {
+    let mut buf = Vec::with_capacity(ns.len() + 1 + text.len());
+    buf.extend_from_slice(ns.as_bytes());
+    buf.push(0xFF);
+    buf.extend_from_slice(text.as_bytes());
+    fnv1a_64(&buf)
+}
+
+pub fn default_is_update(text: &str) -> bool {
+    let cues = [
+        "引っ越し", "移行", "廃止", "更新", "修正", "変更", "変わっ", "代わりに", "現在は", "新しく",
+        "延期", "中止", "キャンセル", "リスケ",
+        "moved to", "migrated", "switched to", "updated", "changed to", "replaced", "no longer",
+        "instead of", "rescheduled", "canceled", "cancelled", "postponed",
+    ];
+    let lower = text.to_ascii_lowercase();
+    cues.iter().any(|kw| text.contains(kw) || lower.contains(kw))
+}
+
+pub fn default_salience(text: &str, perspective: Perspective, entities: &[String]) -> f64 {
+    let mut s = 0.0f64;
+    if !entities.is_empty() {
+        s += 0.45 + (entities.len().min(3) as f64) * 0.08;
     }
-
-    /// An embedder that only names its space: the pool test builds its vectors itself.
-    struct Space(usize);
-
-    #[test]
-    fn checkpoints_contain_session_state_only_and_restore_exactly() {
-        let mut e = Engram::open(
-            Box::new(Store::in_memory().unwrap()),
-            Box::new(Space(2)),
-            Config::default(),
-            "UTC",
-        )
-        .unwrap();
-        let snapshot = EngineState {
-            write_times: vec![1.0, 2.0],
-            exposures: vec![("a".into(), 0.8, 0.5)],
-            dream_cursor: "seed".into(),
-            scrub_cursor: "scrub".into(),
-        };
-        e.restore(snapshot.clone());
-        assert_eq!(e.checkpoint(), snapshot);
-        assert_eq!(e.stats().unwrap().records, 0);
-        assert_eq!(crate::time::tz_field("Fixed;+09:30", 0.0), "Fixed;+09:30");
-    }
-
-    impl Embedder for Space {
-        fn model_id(&self) -> &str {
-            "m"
-        }
-        fn dimension(&self) -> usize {
-            self.0
-        }
-        fn embed_documents(&mut self, _: &[&str]) -> Result<Vec<Vec<f32>>> {
-            Err("unused".into())
-        }
-        fn embed_queries(&mut self, _: &[&str]) -> Result<Vec<Vec<f32>>> {
-            Err("unused".into())
+    if text.chars().any(|c| c.is_ascii_digit()) {
+        let stripped = text.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == ' ');
+        if stripped.contains('.') || stripped.contains('=') || stripped.contains('%') || stripped.contains(':') || stripped.contains("202") {
+            s += 0.30;
         }
     }
-
-    fn random_unit(x: &mut u64, dim: usize) -> Vec<f32> {
-        let v: Vec<f32> = (0..dim)
-            .map(|_| {
-                *x ^= *x << 13;
-                *x ^= *x >> 7;
-                *x ^= *x << 17;
-                (*x >> 11) as f32 / (1u64 << 53) as f32 - 0.5
-            })
-            .collect();
-        normalized(&v)
+    let high_cues = [
+        "アレルギー", "禁止", "絶対", "引っ越し", "移行", "廃止", "採用", "発散", "原因",
+        "修正", "約束", "次回", "提案", "推奨", "仮説", "検証", "好き", "飼い始め", "予定", "会議", "旅行",
+        "疲れ", "落ち込", "嬉し", "不安", "感謝", "ストレス", "励まし",
+        "allergy", "never", "migrated", "promised", "recommend", "hypothesis", "root cause", "burnt out",
+        "went to", "moved", "adopted", "painted", "started", "decided", "favorite", "prefer",
+        "love", "family", "school", "college", "career", "job", "group", "book", "trip", "meeting", "schedule",
+        "yesterday", "last week", "next week", "january", "february", "march", "april",
+        "may", "june", "july", "august", "september", "october", "november", "december",
+    ];
+    let lower = text.to_ascii_lowercase();
+    if high_cues.iter().any(|kw| text.contains(kw) || lower.contains(kw)) {
+        s += 0.50;
     }
+    if text.chars().count() >= 65 && !text.starts_with("Day ") {
+        s += 0.35;
+    }
+    if perspective == Perspective::Affect {
+        s += 0.35;
+    }
+    s.clamp(0.0, 1.0)
+}
 
-    /// The pool as the search used to find it: every cue's `k` nearest, `k` growing ×4
-    /// from `4 × inject_n` until the widening cannot change the pool.
-    fn grown_pool(e: &Engram, qs: &[Vec<f32>], now: f64) -> Vec<Scored> {
-        let total = e.store.count(View::All).unwrap();
-        let min_cos = e.cfg.cosine_floor + e.cfg.min_score * (1.0 - e.cfg.cosine_floor);
-        let mut k = e.cfg.inject_n.saturating_mul(4);
-        loop {
-            let (scored, unseen_cos) = e.scored(qs, now, min_cos, k).unwrap();
-            let top = scored.iter().map(|c| c.1).fold(0.0, f64::max);
-            let floor = e.cfg.min_score.max(e.cfg.relative_score * top);
-            if unseen_cos == f64::NEG_INFINITY || e.activation(unseen_cos) < floor || k >= total {
-                return scored.into_iter().filter(|c| c.1 >= floor).collect();
-            }
-            k = k.saturating_mul(4);
+pub fn clean_text(text: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(max_chars * 2));
+    let mut space = false;
+    let mut count = 0usize;
+    for c in text.chars() {
+        if c.is_control() && !c.is_whitespace() {
+            continue;
         }
-    }
-
-    #[test]
-    fn the_two_pass_pool_is_the_grown_pool() {
-        let mut x = 0x2545_F491_4F6C_DD1Du64;
-        let (mut widened, mut settled) = (0, 0);
-        for round in 0..60 {
-            let dim = 3 + round % 5;
-            let cfg = Config {
-                cosine_floor: [0.0, 0.2, 0.4][round % 3],
-                inject_n: 1 + round % 4,
-                relative_score: [0.0, 0.6, 0.9, 1.0][round % 4],
-                alpha: [0.0, 0.35, 1.0][round % 3],
-                ..Config::default()
-            };
-            let now = 1_700_000_000.0;
-            let mut e = Engram::open(Box::new(Store::in_memory().unwrap()), Box::new(Space(dim)), cfg, "UTC").unwrap();
-            let rows: Vec<Trace> = (0..40 + round * 3)
-                .map(|i| Trace {
-                    id: format!("{i:05}"),
-                    text: format!("t{i}"),
-                    created_at: 1,
-                    tz: "UTC;+00:00".into(),
-                    last_recall: now as i64 - (random_unit(&mut x, 1)[0].abs() * 3.0e6) as i64,
-                    stability: 86_400.0 * (1.0 + 30.0 * f64::from(random_unit(&mut x, 1)[0].abs())),
-                    consolidated: true,
-                    cue: String::new(),
-                    model_id: "m".into(),
-                    vector: random_unit(&mut x, dim),
-                })
-                .collect();
-            e.apply(&rows.iter().map(Write::Insert).collect::<Vec<_>>()).unwrap();
-            for cues in 1..=3 {
-                let qs: Vec<Vec<f32>> = (0..cues).map(|_| random_unit(&mut x, dim)).collect();
-                let key = |p: Vec<Scored>| p.into_iter().map(|c| (c.0.id, c.1.to_bits(), c.2.to_bits())).collect::<Vec<_>>();
-                let (want, got) = (key(grown_pool(&e, &qs, now)), key(e.pool(&qs, now).unwrap()));
-                assert_eq!(got, want, "round {round}, {cues} cues");
-                let (k, min_cos) = (e.cfg.inject_n * 4, e.cfg.cosine_floor + e.cfg.min_score * (1.0 - e.cfg.cosine_floor));
-                let (first, unseen_cos) = e.scored(&qs, now, min_cos, k).unwrap();
-                let floor = e.floor(&first);
-                if unseen_cos == f64::NEG_INFINITY || e.activation(unseen_cos) < floor || k >= e.store.count(View::All).unwrap() {
-                    settled += 1;
-                } else {
-                    widened += 1;
+        if c.is_whitespace() {
+            space = true;
+        } else {
+            if space && !out.is_empty() {
+                if count >= max_chars {
+                    break;
                 }
+                out.push(' ');
+                count += 1;
             }
+            if count >= max_chars {
+                break;
+            }
+            space = false;
+            out.push(c);
+            count += 1;
         }
-        assert!(widened > 10 && settled > 10, "both paths must be exercised: {widened} widened, {settled} settled");
     }
+    out
 }

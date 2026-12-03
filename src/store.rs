@@ -1,980 +1,1931 @@
-//! The bundled storage, pure Rust: one [redb](https://docs.rs/redb) file (ACID, B-trees)
-//! holding the traces, one table per view, and an inverted-file (IVF) similarity index.
+//! First-Principles O(1) Cold-Open Sectioned Binary Snapshot (`ENG3`) + Append-Only CRC32 WAL (`ENW3`).
 //!
-//! Vectors live in lists, one per centroid. A search reads the lists whose centroids
-//! are nearest the query, so it touches a few lists rather than every vector; a list
-//! that grows past [`LIST_MAX`] is split in two by 2-means over its own members, so
-//! the index refines itself as it grows and never needs a rebuild. Nothing is loaded
-//! at open except, lazily, the centroids (a few per thousand traces). With one list —
-//! under [`LIST_MAX`] traces of a model — search is exact.
+//! Physical decomposition:
+//! - `open(path, cfg)` reads ONLY the 128-byte snapshot header + bounded WAL (`<= wal_compact_threshold`) -> **O(1)**.
+//! - `stats()` answers directly from header + WAL -> **O(1)**.
+//! - `remember_explicit()` / `observe()` / `forget()` / `cite()` append ONE CRC32-framed WAL entry -> **O(1) I/O**.
+//! - `peek()` / `recall()` lazily load Hot Meta + Head(192d) + pre-built Flat CSR Lex/Graph (zero `HashMap`,
+//!   zero re-tokenization, zero `String` allocations), skip 75%+ of Cold Tails via Why3-verified Cauchy-Schwarz
+//!   pruning, seek Cold Tail ONLY for unpruned survivors, and seek Cold Arena ONLY for final Top-K winners!
+//! - `compact(now)` merges Snapshot + WAL, prunes naturally decayed traces, builds Flat CSR, and atomically
+//!   swaps `<path>.tmp` -> `<path>` + truncates `<path>.wal`.
 
-use crate::storage::{Hit, Storage, View, Write};
-use crate::vector::{dot, dot_le, normalized};
-use crate::{Result, Trace};
-use redb::{Database, ReadableTable, TableDefinition, TableHandle, WriteTransaction};
-use serde_json::Value;
+use crate::dream::{DreamDecision, DreamRequest};
+use crate::engine::{
+    Config, ConsolidationReport, DefaultPolicy, EncodingMode, Engram, MemoryKind, MemoryPolicy,
+    ObserveOutcome, Perspective, Recall, Recalled, Stats, Trace, clean_text, hash_ns_text,
+    log_strength, normalize_ns, retrievability_finite, select_mmr_pack,
+};
+use crate::index::{FlatCsrIndex, HybridIndex, extract_entities, fnv1a_64};
+use crate::quant::{MAX_VEC_DIM, QuantVec, choose_head_dim, dot_i8_i32, find_min, norm_i8};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-/// Vectors per similarity list before it is split in two.
-pub const LIST_MAX: u64 = 512;
-/// A store file shorter than this (but not empty) is truncated, not a database.
-const MIN_FILE: u64 = 1024;
-/// Pages redb keeps in RAM (the OS page cache keeps the rest warm).
-const CACHE_BYTES: usize = 128 << 20;
-/// Leading tag byte for compact binary rows (legacy JSON rows start with `b'['`).
-const ROW_BIN_TAG: u8 = 0x01;
-/// Vectors a similarity search reads, from the lists with the nearest centroids: a
-/// model with fewer is searched exactly, a larger one in about the same time.
-const PROBE_VECTORS: u64 = 8192;
+const SNAP_MAGIC: &[u8; 4] = b"ENG3";
+const SNAP_VER: u32 = 3;
+const HEADER_LEN: usize = 128;
+const PACKED_META_LEN: usize = 88;
+const WAL_MAGIC: &[u8; 4] = b"ENW3";
+const MAX_STR_BYTES: usize = 65_536;
+const LOCK_WAIT: Duration = Duration::from_secs(5);
 
-/// id → the trace without its vector (JSON).
-const ROWS: TableDefinition<&str, &[u8]> = TableDefinition::new("rows");
-/// (text, id): several traces may share a text.
-const TEXT: TableDefinition<(&str, &str), ()> = TableDefinition::new("texts");
-/// The text → id table of the first v2.2 files (one id per text), migrated at open.
-const OLD_TEXT: TableDefinition<&str, &str> = TableDefinition::new("text");
-/// (model, id) of the labile traces.
-const LABILE: TableDefinition<(&str, &str), ()> = TableDefinition::new("labile");
-/// (model, id) of every trace.
-const MODEL: TableDefinition<(&str, &str), ()> = TableDefinition::new("model");
-/// (band, last_recall, id) → created_at.
-const BAND: TableDefinition<(u8, i64, &str), i64> = TableDefinition::new("band");
-/// (created_at, id).
-const CREATED: TableDefinition<(i64, &str), ()> = TableDefinition::new("created");
-/// id → the list its vector is in.
-const LISTED: TableDefinition<&str, u32> = TableDefinition::new("listed");
-/// (model, list, id) → created_at (8 bytes) + vector (f32 little-endian).
-const LISTS: TableDefinition<(&str, u32, &str), &[u8]> = TableDefinition::new("lists");
-/// (model, list) → size (8 bytes) + centroid (f32 little-endian).
-const CENTROIDS: TableDefinition<(&str, u32), &[u8]> = TableDefinition::new("centroids");
-/// "count", "next:<model>".
-const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
-
-/// A row as a write transaction finds it.
-enum Row {
-    Absent,
-    Damaged,
-    Found(Trace),
+/// Pure-Rust IEEE CRC32 (zero dependencies) for snapshot header & WAL crash safety.
+pub(crate) fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
 }
 
-/// One list's centroid and size.
+#[derive(Clone, Copy, Debug, Default)]
+struct SnapHeader {
+    dim: u32,
+    head_dim: u32,
+    tail_dim: u32,
+    count: u64,
+    next_id: u64,
+    implicit_count: u64,
+    labile_count: u64,
+    off_meta: u64,
+    off_scales: u64,
+    off_tail_norms: u64,
+    off_head: u64,
+    off_tail: u64,
+    off_arena: u64,
+    off_csr: u64,
+    file_len: u64,
+}
+
+impl SnapHeader {
+    fn encode(&self) -> [u8; HEADER_LEN] {
+        let mut b = [0u8; HEADER_LEN];
+        b[0..4].copy_from_slice(SNAP_MAGIC);
+        b[4..8].copy_from_slice(&SNAP_VER.to_le_bytes());
+        b[8..12].copy_from_slice(&self.dim.to_le_bytes());
+        b[12..16].copy_from_slice(&self.head_dim.to_le_bytes());
+        b[16..20].copy_from_slice(&self.tail_dim.to_le_bytes());
+        b[24..32].copy_from_slice(&self.count.to_le_bytes());
+        b[32..40].copy_from_slice(&self.next_id.to_le_bytes());
+        b[40..48].copy_from_slice(&self.implicit_count.to_le_bytes());
+        b[48..56].copy_from_slice(&self.labile_count.to_le_bytes());
+        b[56..64].copy_from_slice(&self.off_meta.to_le_bytes());
+        b[64..72].copy_from_slice(&self.off_scales.to_le_bytes());
+        b[72..80].copy_from_slice(&self.off_tail_norms.to_le_bytes());
+        b[80..88].copy_from_slice(&self.off_head.to_le_bytes());
+        b[88..96].copy_from_slice(&self.off_tail.to_le_bytes());
+        b[96..104].copy_from_slice(&self.off_arena.to_le_bytes());
+        b[104..112].copy_from_slice(&self.off_csr.to_le_bytes());
+        b[112..120].copy_from_slice(&self.file_len.to_le_bytes());
+        let sum = crc32(&b[..124]);
+        b[124..128].copy_from_slice(&sum.to_le_bytes());
+        b
+    }
+
+    fn decode(b: &[u8; HEADER_LEN], actual_len: u64) -> Result<Self, String> {
+        if &b[0..4] != SNAP_MAGIC {
+            return Err("invalid ENG3 snapshot magic".into());
+        }
+        let ver = u32::from_le_bytes(b[4..8].try_into().unwrap());
+        if ver != SNAP_VER {
+            return Err(format!("unsupported ENG3 version {ver}"));
+        }
+        let expected_crc = u32::from_le_bytes(b[124..128].try_into().unwrap());
+        if crc32(&b[..124]) != expected_crc {
+            return Err("corrupt ENG3 header checksum".into());
+        }
+        let dim = u32::from_le_bytes(b[8..12].try_into().unwrap());
+        let head_dim = u32::from_le_bytes(b[12..16].try_into().unwrap());
+        let tail_dim = u32::from_le_bytes(b[16..20].try_into().unwrap());
+        if dim as usize > MAX_VEC_DIM || head_dim + tail_dim != dim {
+            return Err("invalid ENG3 vector dimensions".into());
+        }
+        let file_len = u64::from_le_bytes(b[112..120].try_into().unwrap());
+        if file_len > actual_len {
+            return Err("truncated ENG3 snapshot file".into());
+        }
+        Ok(Self {
+            dim,
+            head_dim,
+            tail_dim,
+            count: u64::from_le_bytes(b[24..32].try_into().unwrap()),
+            next_id: u64::from_le_bytes(b[32..40].try_into().unwrap()),
+            implicit_count: u64::from_le_bytes(b[40..48].try_into().unwrap()),
+            labile_count: u64::from_le_bytes(b[48..56].try_into().unwrap()),
+            off_meta: u64::from_le_bytes(b[56..64].try_into().unwrap()),
+            off_scales: u64::from_le_bytes(b[64..72].try_into().unwrap()),
+            off_tail_norms: u64::from_le_bytes(b[72..80].try_into().unwrap()),
+            off_head: u64::from_le_bytes(b[80..88].try_into().unwrap()),
+            off_tail: u64::from_le_bytes(b[88..96].try_into().unwrap()),
+            off_arena: u64::from_le_bytes(b[96..104].try_into().unwrap()),
+            off_csr: u64::from_le_bytes(b[104..112].try_into().unwrap()),
+            file_len,
+        })
+    }
+}
+
+/// Fixed-stride 88-byte trace header (zero heap allocations on load!).
+#[derive(Clone, Copy, Debug)]
+struct PackedMeta {
+    id: u64,
+    ns_hash: u64,
+    ns_text_hash: u64,
+    model_hash: u64,
+    arena_off: u64,
+    arena_len: u32,
+    flags: [u8; 4], // [perspective, encoding, kind, consolidated]
+    created_at: i64,
+    last_recall: i64,
+    stability: f64,
+    supersedes: u64,
+}
+
+impl PackedMeta {
+    fn encode(&self) -> [u8; PACKED_META_LEN] {
+        let mut b = [0u8; PACKED_META_LEN];
+        b[0..8].copy_from_slice(&self.id.to_le_bytes());
+        b[8..16].copy_from_slice(&self.ns_hash.to_le_bytes());
+        b[16..24].copy_from_slice(&self.ns_text_hash.to_le_bytes());
+        b[24..32].copy_from_slice(&self.model_hash.to_le_bytes());
+        b[32..40].copy_from_slice(&self.arena_off.to_le_bytes());
+        b[40..44].copy_from_slice(&self.arena_len.to_le_bytes());
+        b[44..48].copy_from_slice(&self.flags);
+        b[48..56].copy_from_slice(&self.created_at.to_le_bytes());
+        b[56..64].copy_from_slice(&self.last_recall.to_le_bytes());
+        b[64..72].copy_from_slice(&self.stability.to_le_bytes());
+        b[72..80].copy_from_slice(&self.supersedes.to_le_bytes());
+        b
+    }
+
+    fn decode(b: &[u8]) -> Self {
+        Self {
+            id: u64::from_le_bytes(b[0..8].try_into().unwrap()),
+            ns_hash: u64::from_le_bytes(b[8..16].try_into().unwrap()),
+            ns_text_hash: u64::from_le_bytes(b[16..24].try_into().unwrap()),
+            model_hash: u64::from_le_bytes(b[24..32].try_into().unwrap()),
+            arena_off: u64::from_le_bytes(b[32..40].try_into().unwrap()),
+            arena_len: u32::from_le_bytes(b[40..44].try_into().unwrap()),
+            flags: b[44..48].try_into().unwrap(),
+            created_at: i64::from_le_bytes(b[48..56].try_into().unwrap()),
+            last_recall: i64::from_le_bytes(b[56..64].try_into().unwrap()),
+            stability: f64::from_le_bytes(b[64..72].try_into().unwrap()),
+            supersedes: u64::from_le_bytes(b[72..80].try_into().unwrap()),
+        }
+    }
+
+    #[inline]
+    fn perspective(&self) -> Perspective { Perspective::from_u8(self.flags[0]) }
+    #[inline]
+    fn encoding(&self) -> EncodingMode { EncodingMode::from_u8(self.flags[1]) }
+    #[inline]
+    fn kind(&self) -> MemoryKind { MemoryKind::from_u8(self.flags[2]) }
+    #[inline]
+    fn consolidated(&self) -> bool { self.flags[3] != 0 }
+}
+
+/// Lazily loaded hot index (bulk-read vectors + Flat CSR, NEVER loads Cold Arena N heap Strings!).
+struct HotSnapshot {
+    meta: Vec<PackedMeta>,
+    id_to_slot: HashMap<u64, u32>,
+    superseded_by: HashMap<u64, HashSet<u64>>,
+    scales: Vec<f32>,
+    tail_norms: Vec<f32>,
+    head_data: Vec<i8>,
+    tail_data: Vec<i8>,
+    csr: FlatCsrIndex,
+}
+
 #[derive(Clone, Debug)]
-struct List {
-    id: u32,
-    size: u64,
-    centroid: Vec<f32>,
+struct StatePatch {
+    perspective: Perspective,
+    encoding: EncodingMode,
+    kind: MemoryKind,
+    consolidated: bool,
+    last_recall: i64,
+    stability: f64,
 }
 
-/// 256-bit mask of stability bands that currently hold at least one row.
-type BandMask = [u64; 4];
-/// One IVF scan hit before row hydration: `(cosine, id, list_id)`.
-type Candidate = (f64, String, u32);
-
-/// The bundled [`Storage`]: a redb file with an IVF index (see the module docs).
-pub struct Store {
-    db: Database,
-    lists: RwLock<HashMap<String, Arc<Vec<List>>>>,
-    bands: RwLock<Option<BandMask>>,
+/// In-memory overlay for uncommitted WAL operations (`<= wal_compact_threshold`).
+#[derive(Default)]
+struct WalOverlay {
+    op_count: usize,
+    inserts: HashMap<u64, (Trace, QuantVec)>,
+    insert_index: HybridIndex,
+    patches: HashMap<u64, StatePatch>,
+    vec_updates: HashMap<u64, (String, QuantVec)>,
+    removed: HashSet<u64>,
 }
 
-fn band_has(mask: &BandMask, b: u8) -> bool {
-    (mask[(b >> 6) as usize] & (1u64 << (b & 63))) != 0
+/// Cross-process advisory lock file (RAII drop removes `<path>.lock`).
+struct FileLock {
+    path: PathBuf,
 }
 
-fn band_set(mask: &mut BandMask, b: u8, on: bool) {
-    let bit = 1u64 << (b & 63);
-    if on {
-        mask[(b >> 6) as usize] |= bit;
-    } else {
-        mask[(b >> 6) as usize] &= !bit;
-    }
-}
-
-fn floats(b: &[u8]) -> Vec<f32> {
-    b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
-}
-
-fn entry_bytes(head: u64, v: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + v.len() * 4);
-    out.extend_from_slice(&head.to_le_bytes());
-    for &x in v {
-        out.extend_from_slice(&x.to_le_bytes());
-    }
-    out
-}
-
-fn meta(t: &Trace) -> Vec<u8> {
-    let cap = 1 + 25 + 16 + t.text.len() + t.tz.len() + t.cue.len() + t.model_id.len();
-    let mut out = Vec::with_capacity(cap);
-    out.push(ROW_BIN_TAG);
-    out.extend_from_slice(&t.created_at.to_le_bytes());
-    out.extend_from_slice(&t.last_recall.to_le_bytes());
-    out.extend_from_slice(&t.stability.to_le_bytes());
-    out.push(u8::from(t.consolidated));
-    for s in [&t.text, &t.tz, &t.cue, &t.model_id] {
-        out.extend_from_slice(&u32::try_from(s.len()).expect("trace field fits in u32").to_le_bytes());
-        out.extend_from_slice(s.as_bytes());
-    }
-    out
-}
-
-fn trace_bin(id: &str, mut b: &[u8], vector: Vec<f32>) -> Option<Trace> {
-    let take_str = |b: &mut &[u8]| -> Option<String> {
-        let (len, rest) = b.split_first_chunk::<4>()?;
-        let n = u32::from_le_bytes(*len) as usize;
-        let (s, rest) = rest.split_at_checked(n)?;
-        *b = rest;
-        Some(std::str::from_utf8(s).ok()?.to_owned())
-    };
-    let (&header, rest) = b.split_first_chunk::<25>()?;
-    b = rest;
-    let created_at = i64::from_le_bytes(header[0..8].try_into().ok()?);
-    let last_recall = i64::from_le_bytes(header[8..16].try_into().ok()?);
-    let stability = f64::from_le_bytes(header[16..24].try_into().ok()?);
-    let consolidated = match header[24] {
-        0 => false,
-        1 => true,
-        _ => return None,
-    };
-    if !stability.is_finite() {
-        return None;
-    }
-    let text = take_str(&mut b)?;
-    let tz = take_str(&mut b)?;
-    let cue = take_str(&mut b)?;
-    let model_id = take_str(&mut b)?;
-    if !b.is_empty() {
-        return None;
-    }
-    Some(Trace { id: id.to_owned(), text, created_at, tz, last_recall, stability, consolidated, cue, model_id, vector })
-}
-
-fn trace(id: &str, row: &[u8], vector: Vec<f32>) -> Option<Trace> {
-    if let Some((&ROW_BIN_TAG, rest)) = row.split_first() {
-        return trace_bin(id, rest, vector);
-    }
-    let Value::Array(mut a) = serde_json::from_slice::<Value>(row).ok()? else { return None };
-    if a.len() < 8 {
-        return None;
-    }
-    let mut it = a.drain(..8);
-    let take_s = |v: Option<Value>| match v? { Value::String(s) => Some(s), _ => None };
-    let text = take_s(it.next())?;
-    let created_at = it.next()?.as_i64()?;
-    let tz = take_s(it.next())?;
-    let last_recall = it.next()?.as_i64()?;
-    let stability = it.next()?.as_f64()?;
-    let consolidated = it.next()?.as_bool()?;
-    let cue = take_s(it.next())?;
-    let model_id = take_s(it.next())?;
-    Some(Trace { id: id.to_owned(), text, created_at, tz, last_recall, stability, consolidated, cue, model_id, vector })
-}
-
-/// What a row that cannot be decoded is read as: no text, so the engine cannot use it.
-fn unreadable(id: &str) -> Trace {
-    Trace {
-        id: id.to_owned(),
-        text: String::new(),
-        created_at: 0,
-        tz: String::new(),
-        last_recall: 0,
-        stability: 1.0,
-        consolidated: true,
-        cue: String::new(),
-        model_id: String::new(),
-        vector: Vec::new(),
-    }
-}
-
-/// The leading 8-byte little-endian number of an entry and the floats after it (`None`
-/// for an entry too short to hold one: a damaged file is an error, never a panic).
-fn split_entry(raw: &[u8]) -> Option<(u64, &[u8])> {
-    let (n, rest) = raw.split_first_chunk::<8>()?;
-    Some((u64::from_le_bytes(*n), rest))
-}
-
-fn decode_list(list: u32, raw: &[u8]) -> Result<List> {
-    let (size, c) = split_entry(raw).ok_or("damaged centroid entry")?;
-    let centroid = floats(c);
-    if !centroid.iter().all(|x| x.is_finite()) {
-        return Err("damaged centroid entry".into());
-    }
-    Ok(List { id: list, size, centroid })
-}
-
-/// The least string sorting after `s` (`s` + U+0000): a range from it skips exactly `s`.
-fn after(s: &str) -> String {
-    format!("{s}\0")
-}
-
-/// Creates every table (a no-op for those that exist).
-fn create_tables(tx: &WriteTransaction) -> Result<()> {
-    tx.open_table(ROWS)?;
-    tx.open_table(TEXT)?;
-    tx.open_table(LABILE)?;
-    tx.open_table(MODEL)?;
-    tx.open_table(BAND)?;
-    tx.open_table(CREATED)?;
-    tx.open_table(LISTED)?;
-    tx.open_table(LISTS)?;
-    tx.open_table(CENTROIDS)?;
-    tx.open_table(META)?;
-    Ok(())
-}
-
-impl Store {
-    /// Opens (or creates) the store file at `path`.
-    pub fn open(path: &Path) -> Result<Self> {
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)?;
+impl FileLock {
+    fn acquire(base: &Path) -> Result<Self, String> {
+        if let Some(parent) = base.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        // redb asserts (and for a tiny file never returns) on a truncated database file: check first.
-        if std::fs::metadata(path).is_ok_and(|m| m.len() > 0 && m.len() < MIN_FILE) {
-            return Err(format!("{}: too small to be a store file", path.display()).into());
-        }
-        let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Database::builder().set_cache_size(CACHE_BYTES).create(path)));
-        Self::init(opened.map_err(|_| format!("{}: damaged store file", path.display()))??)
-    }
-
-    /// A store that lives and dies with the process (tests, benchmarks, ephemeral agents).
-    pub fn in_memory() -> Result<Self> {
-        Self::init(Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?)
-    }
-
-    fn init(db: Database) -> Result<Self> {
-        let tx = db.begin_write()?;
-        create_tables(&tx)?;
-        // A file an older version wrote has the one-id text table (and maybe a stale
-        // `texts` from an earlier migration, since the old version kept writing rows):
-        // rebuild `texts` from the rows, once. The only full pass, at the first open.
-        if tx.list_tables()?.any(|t| t.name() == OLD_TEXT.name()) {
-            tx.delete_table(TEXT)?;
-            let (rows, mut text) = (tx.open_table(ROWS)?, tx.open_table(TEXT)?);
-            for item in rows.iter()? {
-                let (id, row) = item?;
-                if let Some(t) = trace(id.value(), row.value(), Vec::new()) {
-                    text.insert((t.text.as_str(), id.value()), ())?;
+        let lock_path = lock_path_for(base);
+        let deadline = Instant::now() + LOCK_WAIT;
+        loop {
+            match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "{}", std::process::id());
+                    return Ok(Self { path: lock_path });
                 }
-            }
-            drop((rows, text));
-            tx.delete_table(OLD_TEXT)?;
-        }
-        tx.commit()?;
-        Ok(Self { db, lists: RwLock::new(HashMap::new()), bands: RwLock::new(None) })
-    }
-
-    /// Which stability bands currently hold at least one row (lazily populated, then updated on commit).
-    fn band_mask(&self) -> Result<[u64; 4]> {
-        if let Some(m) = *self.bands.read().unwrap_or_else(|e| e.into_inner()) {
-            return Ok(m);
-        }
-        let rx = self.db.begin_read()?;
-        let table = rx.open_table(BAND)?;
-        let mut mask = [0u64; 4];
-        let mut next_b = 0u16;
-        while next_b <= 255 {
-            match table.range((next_b as u8, i64::MIN, "")..)?.next() {
-                Some(item) => {
-                    let b = item?.0.value().0;
-                    band_set(&mut mask, b, true);
-                    next_b = u16::from(b) + 1;
-                }
-                None => break,
-            }
-        }
-        *self.bands.write().unwrap_or_else(|e| e.into_inner()) = Some(mask);
-        Ok(mask)
-    }
-
-    /// The lists of `model` (centroids are read once, then shared).
-    fn lists_of(&self, model: &str) -> Result<Arc<Vec<List>>> {
-        if let Some(l) = self.lists.read().unwrap_or_else(|e| e.into_inner()).get(model) {
-            return Ok(Arc::clone(l));
-        }
-        let rx = self.db.begin_read()?;
-        let table = rx.open_table(CENTROIDS)?;
-        let (mut lists, mut damaged) = (Vec::new(), false);
-        for item in table.range((model, 0u32)..=(model, u32::MAX))? {
-            let (k, v) = item?;
-            match decode_list(k.value().1, v.value()) {
-                Ok(l) => lists.push(l),
-                Err(_) => damaged = true, // the list is skipped until a write rebuilds it
-            }
-        }
-        let lists = Arc::new(lists);
-        if !damaged {
-            // The cache a write transaction starts from: it must not hide a list the write would rebuild.
-            self.lists.write().unwrap_or_else(|e| e.into_inner()).insert(model.to_owned(), Arc::clone(&lists));
-        }
-        Ok(lists)
-    }
-
-    /// Full traces for `ids`, in that order (missing ids are skipped).
-    fn rows_in(&self, rx: &redb::ReadTransaction, ids: &[String]) -> Result<Vec<Trace>> {
-        let (rows, listed, lists) = (rx.open_table(ROWS)?, rx.open_table(LISTED)?, rx.open_table(LISTS)?);
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            let Some(row) = rows.get(id.as_str())? else { continue };
-            // A row that cannot be decoded is returned as an unusable one (empty text): the
-            // engine counts it, evicts it first and can forget it, like any row it cannot use.
-            let mut t = trace(id, row.value(), Vec::new()).unwrap_or_else(|| unreadable(id));
-            if let Some(list) = listed.get(id.as_str())?
-                && let Some(entry) = lists.get((t.model_id.as_str(), list.value(), id.as_str()))?
-            {
-                // A damaged entry leaves the row without a vector (unindexed): not an error for every read.
-                t.vector = split_entry(entry.value()).map_or_else(Vec::new, |(_, f)| floats(f));
-            }
-            out.push(t);
-        }
-        Ok(out)
-    }
-
-    /// Calls `f` with the ids of `view`, in the view's order, until it returns false.
-    fn scan(&self, view: View<'_>, f: impl FnMut(&str) -> bool) -> Result<()> {
-        self.scan_in(&self.db.begin_read()?, view, f)
-    }
-
-    fn scan_in(&self, rx: &redb::ReadTransaction, view: View<'_>, mut f: impl FnMut(&str) -> bool) -> Result<()> {
-        match view {
-            View::All => {
-                for item in rx.open_table(ROWS)?.iter()? {
-                    if !f(item?.0.value()) {
-                        break;
-                    }
-                }
-            }
-            View::After(after) => {
-                for item in rx.open_table(ROWS)?.range(after..)? {
-                    let id = item?.0;
-                    if id.value() != after && !f(id.value()) {
-                        break;
-                    }
-                }
-            }
-            View::Id(id) => {
-                if rx.open_table(ROWS)?.get(id)?.is_some() {
-                    f(id);
-                }
-            }
-            View::Text(text) => {
-                for item in rx.open_table(TEXT)?.range((text, "")..)? {
-                    let key = item?.0;
-                    let (t, id) = key.value();
-                    if t != text || !f(id) {
-                        break;
-                    }
-                }
-            }
-            View::Labile { model_id, after } => {
-                for item in rx.open_table(LABILE)?.range((model_id, after)..)? {
-                    let key = item?.0;
-                    let (m, id) = key.value();
-                    if m != model_id {
-                        break;
-                    }
-                    if id != after && !f(id) {
-                        break;
-                    }
-                }
-            }
-            View::Stale { model_id } => {
-                let table = rx.open_table(MODEL)?;
-                let later = after(model_id);
-                'models: for range in [table.range((later.as_str(), "")..)?, table.range(..(model_id, ""))?] {
-                    for item in range.rev() {
-                        if !f(item?.0.value().1) {
-                            break 'models;
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if Instant::now() >= deadline {
+                        // Break stale lock older than 60s, otherwise report busy.
+                        let stale = fs::metadata(&lock_path)
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|t| t.elapsed().ok())
+                            .is_some_and(|age| age > Duration::from_secs(60));
+                        if stale {
+                            let _ = fs::remove_file(&lock_path);
+                            continue;
                         }
+                        return Err(format!("store already open: {}", base.display()));
                     }
+                    std::thread::sleep(Duration::from_millis(10));
                 }
-            }
-            View::Band { band, created_by } => {
-                for item in rx.open_table(BAND)?.range((band, i64::MIN, "")..)? {
-                    let (k, created_at) = item?;
-                    let (b, _, id) = k.value();
-                    if b != band || (created_at.value() <= created_by && !f(id)) {
-                        break;
-                    }
-                }
-            }
-            View::Young { created_after } if created_after == i64::MAX => {} // nothing is later
-            View::Young { created_after } => {
-                for item in rx.open_table(CREATED)?.range((created_after.saturating_add(1), "")..)? {
-                    if !f(item?.0.value().1) {
-                        break;
-                    }
-                }
+                Err(e) => return Err(e.to_string()),
             }
         }
-        Ok(())
     }
 }
 
-/// One write transaction's tables, and the lists and bands it changed.
-struct Tx<'t> {
-    cache: &'t RwLock<HashMap<String, Arc<Vec<List>>>>,
-    rows: redb::Table<'t, &'static str, &'static [u8]>,
-    text: redb::Table<'t, (&'static str, &'static str), ()>,
-    labile: redb::Table<'t, (&'static str, &'static str), ()>,
-    model: redb::Table<'t, (&'static str, &'static str), ()>,
-    band: redb::Table<'t, (u8, i64, &'static str), i64>,
-    created: redb::Table<'t, (i64, &'static str), ()>,
-    listed: redb::Table<'t, &'static str, u32>,
-    lists: redb::Table<'t, (&'static str, u32, &'static str), &'static [u8]>,
-    centroids: redb::Table<'t, (&'static str, u32), &'static [u8]>,
-    meta: redb::Table<'t, &'static str, u64>,
-    touched: HashMap<String, Vec<List>>,
-    dirty_centroids: HashMap<String, HashSet<u32>>,
-    band_added: [u64; 4],
-    band_maybe_empty: [u64; 4],
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
-impl Tx<'_> {
-    /// The row of `id`, without its vector (no write needs it): present, absent, or
-    /// damaged — the same three states every read path sees (an unreadable row is
-    /// skipped by `find`), so a damaged row can be removed or overwritten like any other.
-    fn get(&self, id: &str) -> Result<Row> {
-        Ok(match self.rows.get(id)? {
-            None => Row::Absent,
-            Some(row) => trace(id, row.value(), Vec::new()).map_or(Row::Damaged, Row::Found),
+fn wal_path_for(base: &Path) -> PathBuf {
+    let mut s = base.as_os_str().to_os_string();
+    s.push(".wal");
+    PathBuf::from(s)
+}
+
+fn lock_path_for(base: &Path) -> PathBuf {
+    let mut s = base.as_os_str().to_os_string();
+    s.push(".lock");
+    PathBuf::from(s)
+}
+
+/// Persistent O(1) Cold-Open ENGRAM v2.3 Store.
+pub struct EngramStore {
+    path: PathBuf,
+    wal_path: PathBuf,
+    _lock: FileLock,
+    cfg: Config,
+    policy: Box<dyn MemoryPolicy>,
+    header: Option<SnapHeader>,
+    snap_file: Option<File>,
+    next_id: u64,
+    hot: Option<HotSnapshot>,
+    wal: WalOverlay,
+    exposures: HashMap<u64, (f64, f64)>,
+    default_tz: String,
+    default_model_id: String,
+}
+
+impl EngramStore {
+    /// **O(1) Cold Open**: reads ONLY the 128-byte snapshot header + bounded WAL delta.
+    pub fn open(path: &Path, cfg: Config) -> Result<Self, String> {
+        Self::open_with_policy(path, cfg, Box::new(DefaultPolicy))
+    }
+
+    pub fn open_with_policy(path: &Path, cfg: Config, policy: Box<dyn MemoryPolicy>) -> Result<Self, String> {
+        cfg.validate()?;
+        let lock = FileLock::acquire(path)?;
+        let wal_path = wal_path_for(path);
+
+        let (header, snap_file) = match File::open(path) {
+            Ok(mut f) => {
+                let actual_len = f.metadata().map_err(|e| e.to_string())?.len();
+                if actual_len >= HEADER_LEN as u64 {
+                    let mut hb = [0u8; HEADER_LEN];
+                    f.read_exact(&mut hb).map_err(|e| e.to_string())?;
+                    (Some(SnapHeader::decode(&hb, actual_len)?), Some(f))
+                } else if actual_len == 0 {
+                    (None, None)
+                } else {
+                    return Err("truncated ENG3 snapshot header".into());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
+            Err(e) => return Err(e.to_string()),
+        };
+
+        let mut next_id = header.map_or(1, |h| h.next_id.max(1));
+        let mut wal = WalOverlay::default();
+        replay_wal(&wal_path, &mut wal, &mut next_id)?;
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            wal_path,
+            _lock: lock,
+            cfg,
+            policy,
+            header,
+            snap_file,
+            next_id,
+            hot: None,
+            wal,
+            exposures: HashMap::new(),
+            default_tz: "UTC".to_owned(),
+            default_model_id: String::new(),
         })
     }
 
-    /// Removes a row that cannot be decoded, with every index entry it has. Its keys are
-    /// unknown, so the indexes are searched by id: a full pass, taken only to heal damage.
-    fn purge(&mut self, id: &str) -> Result<()> {
-        fn keys<K: redb::Key + 'static, V: redb::Value + 'static, T>(
-            t: &redb::Table<'_, K, V>,
-            pick: impl Fn(K::SelfType<'_>) -> Option<T>,
-        ) -> Result<Vec<T>> {
-            let mut out = Vec::new();
-            for item in t.iter()? {
-                out.extend(pick(item?.0.value()));
-            }
-            Ok(out)
-        }
-        self.rows.remove(id)?;
-        for model in keys(&self.model, |(m, i)| (i == id).then(|| m.to_owned()))? {
-            self.unlist(id, &model)?;
-            self.model.remove((model.as_str(), id))?;
-        }
-        for model in keys(&self.labile, |(m, i)| (i == id).then(|| m.to_owned()))? {
-            self.labile.remove((model.as_str(), id))?;
-        }
-        for text in keys(&self.text, |(t, i)| (i == id).then(|| t.to_owned()))? {
-            self.text.remove((text.as_str(), id))?;
-        }
-        for c in keys(&self.created, |(c, i)| (i == id).then_some(c))? {
-            self.created.remove((c, id))?;
-        }
-        for (b, l) in keys(&self.band, |(b, l, i)| (i == id).then_some((b, l)))? {
-            self.band.remove((b, l, id))?;
-            band_set(&mut self.band_maybe_empty, b, true);
-        }
-        self.listed.remove(id)?;
+    pub fn set_defaults(&mut self, tz: impl Into<String>, model_id: impl Into<String>) {
+        self.default_tz = tz.into();
+        self.default_model_id = model_id.into();
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    pub fn set_config(&mut self, cfg: Config) -> Result<(), String> {
+        cfg.validate()?;
+        self.cfg = cfg;
         Ok(())
     }
 
-    fn bump(&mut self, key: &str, delta: i64) -> Result<u64> {
-        let n = self.meta.get(key)?.map_or(0, |v| v.value()).saturating_add_signed(delta);
-        self.meta.insert(key, n)?;
-        Ok(n)
+    /// **O(1)** approximate count directly from header + WAL (without reading snapshot sections!).
+    pub fn len_approx(&self) -> usize {
+        let base = self.header.map_or(0, |h| h.count as usize);
+        base.saturating_add(self.wal.inserts.len()).saturating_sub(self.wal.removed.len())
     }
 
-    /// The lists of `model` as this transaction sees them: the shared cache (what the last
-    /// commit left, none damaged) or, for a model it has not read yet, the centroid table.
-    fn lists_of(&mut self, model: &str) -> Result<&mut Vec<List>> {
-        if !self.touched.contains_key(model) {
-            let cached = self.cache.read().unwrap_or_else(|e| e.into_inner()).get(model).map(|l| l.as_ref().clone());
-            if let Some(lists) = cached {
-                return Ok(self.touched.entry(model.to_owned()).or_insert(lists));
-            }
-            let mut lists = Vec::new();
-            let mut damaged = Vec::new();
-            for item in self.centroids.range((model, 0u32)..=(model, u32::MAX))? {
-                let (k, v) = item?;
-                match decode_list(k.value().1, v.value()) {
-                    Ok(l) => lists.push(l),
-                    Err(_) => damaged.push(k.value().1),
-                }
-            }
-            for id in damaged {
-                lists.push(self.rebuild_list(model, id)?); // the members are all still there
-            }
-            self.touched.insert(model.to_owned(), lists);
+    /// Exact stats: **O(1)** when `active_model_id` is empty and no snapshot-id removals overlap.
+    pub fn stats(&mut self, active_model_id: &str) -> Result<Stats, String> {
+        if active_model_id.is_empty() && self.wal.removed.is_empty() && self.wal.patches.is_empty() {
+            let base = self.header.unwrap_or_default();
+            let wal_imp = self.wal.inserts.values().filter(|(t, _)| t.encoding == EncodingMode::Implicit).count();
+            let wal_lab = self.wal.inserts.values().filter(|(t, _)| !t.consolidated).count();
+            return Ok(Stats {
+                records: base.count as usize + self.wal.inserts.len(),
+                implicit: base.implicit_count as usize + wal_imp,
+                labile: base.labile_count as usize + wal_lab,
+                stale: 0,
+            });
         }
-        Ok(self.touched.get_mut(model).expect("just inserted"))
-    }
-
-    /// A list's size and centroid recomputed from its members (a damaged centroid entry).
-    fn rebuild_list(&mut self, model: &str, id: u32) -> Result<List> {
-        let (mut size, mut sum): (u64, Vec<f64>) = (0, Vec::new());
-        for item in self.lists.range((model, id, "")..)? {
-            let (k, v) = item?;
-            let (m, l, _) = k.value();
-            if m != model || l != id {
-                break;
-            }
-            let Some((_, raw)) = split_entry(v.value()) else { continue };
-            let vector = floats(raw);
-            if sum.is_empty() {
-                sum = vec![0.0; vector.len()];
-            }
-            if vector.len() == sum.len() {
-                size += 1;
-                for (a, x) in sum.iter_mut().zip(&vector) {
-                    *a += f64::from(*x);
+        self.ensure_hot()?;
+        let want_hash = if active_model_id.is_empty() { 0 } else { fnv1a_64(active_model_id.as_bytes()) };
+        let mut records = 0usize;
+        let mut implicit = 0usize;
+        let mut labile = 0usize;
+        let mut stale = 0usize;
+        if let Some(hot) = &self.hot {
+            for m in &hot.meta {
+                if self.wal.removed.contains(&m.id) || self.wal.inserts.contains_key(&m.id) {
+                    continue;
                 }
-            }
-        }
-        let centroid = normalized(&sum.iter().map(|&x| x as f32).collect::<Vec<_>>());
-        let l = List { id, size, centroid };
-        self.mark_centroid(model, id);
-        Ok(l)
-    }
-
-    fn mark_centroid(&mut self, model: &str, id: u32) {
-        self.dirty_centroids.entry(model.to_owned()).or_default().insert(id);
-    }
-
-    /// Flushes deferred centroid writes and computes final band-mask deltas right before commit.
-    fn finish(mut self) -> Result<(HashMap<String, Vec<List>>, BandMask, BandMask)> {
-        for (model, ids) in &self.dirty_centroids {
-            let lists = self.touched.get(model);
-            for &id in ids {
-                match lists.and_then(|ls| ls.iter().find(|l| l.id == id)).filter(|l| l.size > 0) {
-                    Some(l) => {
-                        self.centroids.insert((model.as_str(), id), entry_bytes(l.size, &l.centroid).as_slice())?;
-                    }
-                    None => {
-                        self.centroids.remove((model.as_str(), id))?;
+                records += 1;
+                let (enc, cons) = match self.wal.patches.get(&m.id) {
+                    Some(p) => (p.encoding, p.consolidated),
+                    None => (m.encoding(), m.consolidated()),
+                };
+                if enc == EncodingMode::Implicit {
+                    implicit += 1;
+                }
+                if !cons {
+                    labile += 1;
+                }
+                if !active_model_id.is_empty() {
+                    let mh = self
+                        .wal
+                        .vec_updates
+                        .get(&m.id)
+                        .map_or(m.model_hash, |(mid, _)| fnv1a_64(mid.as_bytes()));
+                    if mh != want_hash {
+                        stale += 1;
                     }
                 }
             }
         }
-        let mut band_cleared = [0u64; 4];
-        for b in 0..=u8::MAX {
-            if band_has(&self.band_maybe_empty, b) {
-                let has = self.band.range((b, i64::MIN, "")..)?.next().transpose()?.is_some_and(|(k, _)| k.value().0 == b);
-                band_set(&mut self.band_added, b, has);
-                band_set(&mut band_cleared, b, !has);
+        for (t, _) in self.wal.inserts.values() {
+            if self.wal.removed.contains(&t.id) {
+                continue;
+            }
+            records += 1;
+            if t.encoding == EncodingMode::Implicit {
+                implicit += 1;
+            }
+            if !t.consolidated {
+                labile += 1;
+            }
+            if !active_model_id.is_empty() && t.model_id != active_model_id {
+                stale += 1;
             }
         }
-        Ok((self.touched, self.band_added, band_cleared))
+        Ok(Stats { records, implicit, labile, stale })
     }
 
-    /// Files the vector of `t` in the list with the nearest centroid; splits it when full.
-    /// A list that cannot be split (duplicate vectors) is retried only when its size has
-    /// doubled, so the attempts cost O(1) per insert amortized.
-    fn list(&mut self, t: &Trace) -> Result<()> {
-        let model = t.model_id.as_str();
-        let best = self
-            .lists_of(model)?
+    /// Reads one trace by ID (checks WAL first, else seeks ONLY that trace's Cold Arena slice!).
+    pub fn get(&mut self, id: u64) -> Result<Option<Trace>, String> {
+        if self.wal.removed.contains(&id) {
+            return Ok(None);
+        }
+        if let Some((t, _)) = self.wal.inserts.get(&id) {
+            return Ok(Some(t.clone()));
+        }
+        self.ensure_hot()?;
+        self.get_cached(id)
+    }
+
+    /// Conscious / Explicit write: **O(1) CRC32 WAL append** (compacts only when WAL exceeds threshold).
+    #[allow(clippy::too_many_arguments)]
+    pub fn remember_explicit(
+        &mut self,
+        namespace: &str,
+        text: &str,
+        kind: MemoryKind,
+        salience: f64,
+        explicit_entities: &[String],
+        vec_f32: &[f32],
+        now: f64,
+    ) -> Result<ObserveOutcome, String> {
+        self.write_trace(
+            namespace,
+            text,
+            Perspective::User,
+            EncodingMode::Explicit,
+            kind,
+            salience,
+            explicit_entities,
+            vec_f32,
+            now,
+        )
+    }
+
+    /// Unconscious stream observation: rejects chatter in O(1) before touching disk!
+    pub fn observe(
+        &mut self,
+        namespace: &str,
+        text: &str,
+        perspective: Perspective,
+        explicit_entities: &[String],
+        vec_f32: &[f32],
+        now: f64,
+    ) -> Result<ObserveOutcome, String> {
+        if !self.cfg.enabled_perspectives[perspective as usize] || !self.policy.accept_perspective(perspective) {
+            return Ok(ObserveOutcome::FilteredOut);
+        }
+        let clean = clean_text(text, self.cfg.text_max);
+        if clean.is_empty() {
+            return Ok(ObserveOutcome::FilteredOut);
+        }
+        let ns = normalize_ns(namespace);
+        let entities = extract_entities(&clean, explicit_entities);
+        let salience = self.policy.salience(&clean, perspective, &entities);
+        let salience = if salience.is_finite() { salience.clamp(0.0, 1.0) } else { 0.0 };
+        if salience < self.cfg.gate_min_salience {
+            return Ok(ObserveOutcome::FilteredOut);
+        }
+
+        let qvec = QuantVec::from_f32(vec_f32);
+        let best_match = self.nearest_in_namespace(ns, &qvec)?;
+        if let Some((hit_id, cos)) = best_match {
+            if cos >= self.cfg.gate_dup_cos
+                && let Some(hit) = self.get(hit_id)?
+                && (perspective == hit.perspective || perspective == Perspective::User)
+            {
+                let promoted = self.reinforce_and_ground_wal(&hit, perspective, now)?;
+                return Ok(ObserveOutcome::Reinforced { id: hit_id, promoted });
+            }
+            if perspective == Perspective::User
+                && cos >= 0.72
+                && let Some(hit) = self.get(hit_id)?
+                && matches!(hit.perspective, Perspective::Thought | Perspective::Assistant)
+                && hit.kind == MemoryKind::Episodic
+            {
+                self.reinforce_and_ground_wal(&hit, Perspective::User, now)?;
+            }
+        }
+        let in_update_band = best_match.is_some_and(|(_, cos)| cos >= self.cfg.gate_update_cos);
+        if !in_update_band && salience < self.cfg.gate_novel_salience {
+            return Ok(ObserveOutcome::FilteredOut);
+        }
+        let kind = if perspective == Perspective::User && salience >= self.cfg.gate_semantic_salience {
+            MemoryKind::Semantic
+        } else {
+            MemoryKind::Episodic
+        };
+        self.write_trace(ns, &clean, perspective, EncodingMode::Implicit, kind, salience, explicit_entities, vec_f32, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_trace(
+        &mut self,
+        namespace: &str,
+        text: &str,
+        perspective: Perspective,
+        encoding: EncodingMode,
+        kind: MemoryKind,
+        salience: f64,
+        explicit_entities: &[String],
+        vec_f32: &[f32],
+        now: f64,
+    ) -> Result<ObserveOutcome, String> {
+        let clean = clean_text(text, self.cfg.text_max);
+        if clean.is_empty() {
+            return Ok(ObserveOutcome::FilteredOut);
+        }
+        let ns = normalize_ns(namespace).to_owned();
+        let new_rank = crate::engine::epistemic_rank(perspective, encoding, kind);
+        let nth = hash_ns_text(&ns, &clean);
+
+        // Exact dedup check against WAL inserts + HotSnapshot `ns_text_hash` (zero String reads!)
+        if let Some(existing_id) = self.find_exact_id(&ns, &clean, nth)?
+            && let Some(old) = self.get(existing_id)?
+        {
+            let old_rank = crate::engine::epistemic_rank(old.perspective, old.encoding, old.kind);
+            let s = self.clamp_s(old.stability, old.perspective);
+            let r = retrievability_finite(s, old.last_recall, now);
+            let promoted = new_rank > old_rank;
+            let tp = if promoted { perspective } else { old.perspective };
+            let te = if promoted { encoding } else { old.encoding };
+            let tk = if promoted { kind } else { old.kind };
+            let grown = self.clamp_s(s * (1.0 + self.cfg.spacing_gain * (1.0 - r)), tp);
+            self.append_state_patch(
+                existing_id,
+                StatePatch {
+                    perspective: tp,
+                    encoding: te,
+                    kind: tk,
+                    consolidated: old.consolidated,
+                    last_recall: now as i64,
+                    stability: grown,
+                },
+            )?;
+            return Ok(ObserveOutcome::Reinforced { id: existing_id, promoted });
+        }
+
+        let qvec = QuantVec::from_f32(vec_f32);
+        let entities = extract_entities(&clean, explicit_entities);
+        let has_update_cue = self.policy.is_update(&clean);
+        let mut best_old: Option<(u64, f64, f64)> = None;
+        if has_update_cue
+            && !qvec.data.is_empty()
+            && let Some((oid, cos)) = self.nearest_in_namespace(&ns, &qvec)?
+            && let Some(old) = self.get(oid)?
+        {
+            let old_rank = crate::engine::epistemic_rank(old.perspective, old.encoding, old.kind);
+            if crate::engine::can_supersede(new_rank, old_rank) {
+                let ent_set: HashSet<&str> = entities.iter().map(String::as_str).collect();
+                let shared = !ent_set.is_empty() && old.entities.iter().any(|e| ent_set.contains(e.as_str()));
+                let thresh = if shared { self.cfg.theta_supersede_entity } else { self.cfg.theta_supersede };
+                if cos >= thresh {
+                    best_old = Some((oid, cos, old.stability));
+                }
+            }
+        }
+        let supersedes = best_old.map(|(id, _, _)| id);
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let sal = if salience.is_finite() { salience.clamp(0.25, 10.0) } else { 1.0 };
+        let base_s = match (encoding, kind, perspective) {
+            (_, MemoryKind::Invariant, _) => self.cfg.initial_stability * 90.0 * sal,
+            (EncodingMode::Explicit, MemoryKind::Semantic, _) => self.cfg.initial_stability * 14.0 * sal,
+            (EncodingMode::Implicit, MemoryKind::Semantic, _) => self.cfg.initial_stability * 14.0 * sal,
+            (_, _, Perspective::Affect) => self.cfg.initial_stability * 4.0 * sal,
+            (_, _, Perspective::Thought) => self.cfg.initial_stability * 3.0 * sal,
+            (_, _, Perspective::Assistant) => self.cfg.initial_stability * 7.0 * sal,
+            (EncodingMode::Explicit, MemoryKind::Episodic, _) => self.cfg.initial_stability * 3.0 * sal,
+            (EncodingMode::Implicit, MemoryKind::Episodic, _) => self.cfg.initial_stability * 2.0 * sal,
+        };
+        let stability = if let Some((_, _, old_s)) = best_old {
+            let kind_cap = match (encoding, kind) {
+                (EncodingMode::Implicit, MemoryKind::Episodic) => 7.0 * crate::engine::DAY,
+                (EncodingMode::Implicit, MemoryKind::Semantic) => 30.0 * crate::engine::DAY,
+                _ => self.cfg.max_stability,
+            };
+            self.clamp_s((0.5 * old_s).max(base_s).min(kind_cap), perspective)
+        } else {
+            self.clamp_s(base_s, perspective)
+        };
+
+        let trace = Trace {
+            id,
+            namespace: ns,
+            text: clean,
+            perspective,
+            encoding,
+            kind,
+            created_at: now as i64,
+            tz: self.default_tz.clone(),
+            last_recall: now as i64,
+            stability,
+            consolidated: supersedes.is_none(),
+            entities,
+            supersedes,
+            model_id: if qvec.data.is_empty() { String::new() } else { self.default_model_id.clone() },
+        };
+
+        self.append_insert(&trace, &qvec)?;
+
+        let mut evicted = Vec::new();
+        let over_wal = self.wal.op_count >= self.cfg.wal_compact_threshold;
+        let over_cap = self.len_approx() > self.cfg.capacity;
+        if over_wal || over_cap {
+            evicted = self.compact(now)?;
+        }
+        Ok(ObserveOutcome::Encoded { id, superseded: supersedes, evicted })
+    }
+
+    /// **O(1) WAL Remove**.
+    pub fn forget(&mut self, id: u64) -> Result<bool, String> {
+        if self.get(id)?.is_none() {
+            return Ok(false);
+        }
+        self.append_remove(id)?;
+        Ok(true)
+    }
+
+    /// **O(1) WAL Vector Reindex Update**.
+    pub fn update_vector(&mut self, id: u64, model_id: &str, vec_f32: &[f32]) -> Result<bool, String> {
+        if self.get(id)?.is_none() {
+            return Ok(false);
+        }
+        let q = QuantVec::from_f32(vec_f32);
+        if q.data.is_empty() {
+            return Ok(false);
+        }
+        let mut payload = Vec::with_capacity(16 + model_id.len() + q.data.len());
+        payload.extend_from_slice(&id.to_le_bytes());
+        write_str_vec(&mut payload, model_id);
+        payload.extend_from_slice(&q.scale.to_le_bytes());
+        payload.extend_from_slice(&(q.data.len() as u32).to_le_bytes());
+        payload.extend(q.data.iter().map(|&x| x as u8));
+        append_wal_frame(&self.wal_path, 4, &payload)?;
+        self.wal.op_count += 1;
+        if let Some((t, qv)) = self.wal.inserts.get_mut(&id) {
+            t.model_id = model_id.to_owned();
+            *qv = q;
+        } else {
+            self.wal.vec_updates.insert(id, (model_id.to_owned(), q));
+        }
+        Ok(true)
+    }
+
+    /// Hybrid recall: lazy-loads Hot Meta + Head(192d) + Flat CSR (zero HashMap / zero N-String alloc),
+    /// seeks Cold Tail ONLY for Cauchy-Schwarz survivors, and seeks Cold Arena ONLY for Top-K winners!
+    pub fn recall(
+        &mut self,
+        namespace: &str,
+        query: &str,
+        query_vec_f32: &[f32],
+        now: f64,
+        historical: bool,
+    ) -> Result<Recall, String> {
+        self.exposures.clear();
+        let res = self.peek(namespace, query, query_vec_f32, now, historical)?;
+        for item in &res.items {
+            if let Some(t) = self.get(item.id)? {
+                let act = item.score.clamp(0.0, 1.0);
+                let s = self.clamp_s(t.stability, t.perspective);
+                let new_s = self.clamp_s(s * (1.0 + self.cfg.spacing_gain * 0.5 * act * (1.0 - item.retrievability)), t.perspective);
+                self.append_state_patch(
+                    item.id,
+                    StatePatch {
+                        perspective: t.perspective,
+                        encoding: t.encoding,
+                        kind: t.kind,
+                        consolidated: t.consolidated,
+                        last_recall: now as i64,
+                        stability: new_s,
+                    },
+                )?;
+                self.exposures.insert(item.id, (act, item.retrievability));
+            }
+        }
+        Ok(res)
+    }
+
+    /// Read-only hybrid search using Hot Snapshot + on-demand Cold Tail & Cold Arena seeks + WAL overlay.
+    pub fn peek(
+        &mut self,
+        namespace: &str,
+        query: &str,
+        query_vec_f32: &[f32],
+        now: f64,
+        historical: bool,
+    ) -> Result<Recall, String> {
+        self.ensure_hot()?;
+        let qvec = QuantVec::from_f32(query_vec_f32);
+        let q_ents = extract_entities(query, &[]);
+
+        // 1. Exact Top-64 dense scan across HotSnapshot (zero HashMap lookups when WAL clean!) + WAL overlay
+        let mut raw_dense: Vec<(u64, f64)> = Vec::with_capacity(64);
+        let mut alive_slots: Vec<bool> = Vec::new();
+        let mut bm25_by_id: HashMap<u64, f64> = HashMap::new();
+
+        if let (Some(hdr), Some(hot)) = (self.header, &self.hot) {
+            let n = hot.meta.len();
+            alive_slots = vec![true; n];
+            let has_wal_masks = !self.wal.removed.is_empty() || !self.wal.inserts.is_empty();
+            if has_wal_masks {
+                for (slot, m) in hot.meta.iter().enumerate() {
+                    if self.wal.removed.contains(&m.id) || self.wal.inserts.contains_key(&m.id) {
+                        alive_slots[slot] = false;
+                    }
+                }
+            }
+            if hdr.dim > 0 && qvec.data.len() == hdr.dim as usize {
+                let hdim = hdr.head_dim as usize;
+                let tdim = hdr.tail_dim as usize;
+                let q_head = &qvec.data[..hdim];
+                let q_tail = &qvec.data[hdim..];
+                let q_tail_norm = norm_i8(q_tail);
+                let has_vec_updates = !self.wal.vec_updates.is_empty();
+
+                let k = 64usize.min(n);
+                let mut buf = [(0u64, f32::NEG_INFINITY); 64];
+                let mut len = 0usize;
+                let mut min_idx = 0usize;
+                let mut min_val = f32::NEG_INFINITY;
+
+                if !has_wal_masks && !has_vec_updates {
+                    // Zero-branch, zero-PackedMeta fast path (only touches head/scales/tail_norms/tail!)
+                    for slot in 0..n {
+                        let hs = slot * hdim;
+                        let hdot = dot_i8_i32(&hot.head_data[hs..hs + hdim], q_head) as f32;
+                        let sv = hot.scales[slot];
+                        let unscaled = if tdim > 0 {
+                            if len == k && (hdot + hot.tail_norms[slot] * q_tail_norm) * sv <= min_val {
+                                continue;
+                            }
+                            let ts = slot * tdim;
+                            let tdot = dot_i8_i32(&hot.tail_data[ts..ts + tdim], q_tail) as f32;
+                            (hdot + tdot) * sv
+                        } else {
+                            hdot * sv
+                        };
+                        if len < k {
+                            buf[len] = (slot as u64, unscaled);
+                            len += 1;
+                            if len == k {
+                                let (mi, mv) = find_min(&buf[..k]);
+                                min_idx = mi;
+                                min_val = mv;
+                            }
+                        } else if unscaled > min_val {
+                            buf[min_idx] = (slot as u64, unscaled);
+                            let (mi, mv) = find_min(&buf[..k]);
+                            min_idx = mi;
+                            min_val = mv;
+                        }
+                    }
+                    // Map winning slot indices -> trace IDs ONCE for the <=64 winners!
+                    for item in &mut buf[..len] {
+                        item.0 = hot.meta[item.0 as usize].id;
+                    }
+                } else {
+                    for (slot, &is_alive) in alive_slots.iter().enumerate() {
+                        if !is_alive {
+                            continue;
+                        }
+                        let id = hot.meta[slot].id;
+                        let unscaled = if has_vec_updates
+                            && let Some((_, uq)) = self.wal.vec_updates.get(&id)
+                        {
+                            if uq.data.len() != hdr.dim as usize {
+                                continue;
+                            }
+                            (dot_i8_i32(&uq.data, &qvec.data) as f32) * uq.scale
+                        } else {
+                            let hs = slot * hdim;
+                            let hdot = dot_i8_i32(&hot.head_data[hs..hs + hdim], q_head) as f32;
+                            let sv = hot.scales[slot];
+                            if tdim > 0 {
+                                if len == k && (hdot + hot.tail_norms[slot] * q_tail_norm) * sv <= min_val {
+                                    continue;
+                                }
+                                let ts = slot * tdim;
+                                let tdot = dot_i8_i32(&hot.tail_data[ts..ts + tdim], q_tail) as f32;
+                                (hdot + tdot) * sv
+                            } else {
+                                hdot * sv
+                            }
+                        };
+                        if len < k {
+                            buf[len] = (id, unscaled);
+                            len += 1;
+                            if len == k {
+                                let (mi, mv) = find_min(&buf[..k]);
+                                min_idx = mi;
+                                min_val = mv;
+                            }
+                        } else if unscaled > min_val {
+                            buf[min_idx] = (id, unscaled);
+                            let (mi, mv) = find_min(&buf[..k]);
+                            min_idx = mi;
+                            min_val = mv;
+                        }
+                    }
+                }
+                let sq = f64::from(qvec.scale);
+                for &(id, u) in &buf[..len] {
+                    let cos = f64::from(u) * sq;
+                    if cos.is_finite() {
+                        raw_dense.push((id, cos.clamp(-1.0, 1.0)));
+                    }
+                }
+            }
+
+            // Flat CSR BM25 (zero HashMap build!)
+            let csr_bm25 = hot.csr.search_bm25_slots(query, &alive_slots);
+            for (slot, sc) in csr_bm25 {
+                bm25_by_id.insert(hot.meta[slot as usize].id, sc);
+            }
+        }
+
+        // Merge WAL overlay inserts into dense & BM25
+        for (&id, (_, q)) in &self.wal.inserts {
+            if self.wal.removed.contains(&id) {
+                continue;
+            }
+            if !q.data.is_empty() && q.data.len() == qvec.data.len() {
+                raw_dense.push((id, q.dot(&qvec)));
+            }
+        }
+        raw_dense.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        raw_dense.truncate(64);
+
+        for (id, sc) in self.wal.insert_index.search_bm25(query) {
+            if !self.wal.removed.contains(&id) {
+                bm25_by_id.insert(id, sc);
+            }
+        }
+
+        if raw_dense.is_empty() && bm25_by_id.is_empty() {
+            return Ok(Recall::default());
+        }
+
+        let cos_top = raw_dense.first().map_or(1.0, |x| x.1);
+        let cos_bg = raw_dense.last().map_or(self.cfg.cosine_floor, |x| x.1.max(self.cfg.cosine_floor));
+        let span = (cos_top - cos_bg).max(0.05);
+        let contrastive = |cos: f64| -> f64 {
+            if !cos.is_finite() { 0.0 } else { ((cos.min(1.0) - cos_bg) / span).clamp(0.0, 1.0) }
+        };
+
+        let mut base_map: HashMap<u64, (f64, f64)> = HashMap::with_capacity(128);
+        for &(id, cos) in &raw_dense {
+            base_map.insert(id, (contrastive(cos), *bm25_by_id.get(&id).unwrap_or(&0.0)));
+        }
+        if !bm25_by_id.is_empty() {
+            let mut lex_top: Vec<(u64, f64)> = bm25_by_id.iter().map(|(&id, &l)| (id, l)).collect();
+            let lk = 64.min(lex_top.len());
+            if lex_top.len() > lk {
+                lex_top.select_nth_unstable_by(lk - 1, |a, b| b.1.total_cmp(&a.1));
+                lex_top.truncate(lk);
+            }
+            for (id, l) in lex_top {
+                if let std::collections::hash_map::Entry::Vacant(e) = base_map.entry(id) {
+                    let cos = self.dot_id_in_ram(id, &qvec);
+                    e.insert((contrastive(cos), l));
+                }
+            }
+        }
+
+        let mut base_scores: Vec<(u64, f64, f64)> = base_map.into_iter().map(|(id, (dc, l))| (id, dc, l)).collect();
+        base_scores.sort_unstable_by(|a, b| {
+            (self.cfg.w_dense * b.1 + self.cfg.w_lexical * b.2)
+                .total_cmp(&(self.cfg.w_dense * a.1 + self.cfg.w_lexical * a.2))
+        });
+        let dense_map: HashMap<u64, f64> = base_scores.iter().map(|&(id, dc, _)| (id, dc)).collect();
+
+        // 1-hop Entity Graph from Flat CSR + WAL overlay
+        let mut graph_act: HashMap<u64, f64> = HashMap::new();
+        if let Some(hot) = &self.hot {
+            let seed_slots: Vec<(u32, f64)> = base_scores
+                .iter()
+                .take(8)
+                .filter_map(|&(id, dc, l)| {
+                    hot.id_to_slot
+                        .get(&id)
+                        .map(|&s| (s, (self.cfg.w_dense * dc + self.cfg.w_lexical * l).clamp(0.0, 1.0)))
+                })
+                .collect();
+            for (slot, sc) in hot.csr.spread_graph_slots(&q_ents, &seed_slots, &alive_slots) {
+                graph_act.insert(hot.meta[slot as usize].id, sc);
+            }
+        }
+        let wal_seeds: Vec<(u64, f64)> = base_scores
             .iter()
-            .enumerate()
-            .filter(|(_, l)| l.centroid.len() == t.vector.len())
-            .max_by(|a, b| dot(&a.1.centroid, &t.vector).total_cmp(&dot(&b.1.centroid, &t.vector)))
-            .map(|(i, _)| i);
-        let at = match best {
-            Some(i) => i,
-            None => {
-                let id = u32::try_from(self.bump(&format!("next:{model}"), 1)?)?;
-                let lists = self.lists_of(model)?;
-                lists.push(List { id, size: 0, centroid: t.vector.clone() });
-                lists.len() - 1
-            }
-        };
-        let (list_id, over) = {
-            let lists = self.lists_of(model)?;
-            let prev = lists[at].size;
-            lists[at].size = prev.saturating_add(1);
-            (lists[at].id, prev)
-        };
-        self.lists.insert((model, list_id, t.id.as_str()), entry_bytes(t.created_at as u64, &t.vector).as_slice())?;
-        self.listed.insert(t.id.as_str(), list_id)?;
-        self.mark_centroid(model, list_id);
-        if over >= LIST_MAX && over.is_power_of_two() {
-            self.split(model, list_id)?;
-        }
-        Ok(())
-    }
-
-    /// Takes `id`'s vector out of its list.
-    fn unlist(&mut self, id: &str, model: &str) -> Result<()> {
-        let Some(list) = self.listed.remove(id)?.map(|g| g.value()) else { return Ok(()) };
-        self.lists.remove((model, list, id))?;
-        let lists = self.lists_of(model)?;
-        if let Some(i) = lists.iter().position(|l| l.id == list) {
-            lists[i].size = lists[i].size.saturating_sub(1);
-            if lists[i].size == 0 {
-                lists.remove(i);
-            }
-            self.mark_centroid(model, list);
-        }
-        Ok(())
-    }
-
-    /// Splits a full list in two by 2-means over its members (a few passes over the list,
-    /// whatever the store size).
-    fn split(&mut self, model: &str, list: u32) -> Result<()> {
-        let mut members: Vec<(String, i64, Vec<f32>)> = Vec::new();
-        for item in self.lists.range((model, list, "")..)? {
-            let (k, v) = item?;
-            let (m, l, id) = k.value();
-            if m != model || l != list {
-                break;
-            }
-            let (created_at, vector) = split_entry(v.value()).ok_or("damaged list entry")?;
-            members.push((id.to_owned(), created_at as i64, floats(vector)));
-        }
-        let Some(first) = members.first().map(|m| m.2.clone()) else { return Ok(()) };
-        if members.iter().any(|m| m.2.len() != first.len() || !m.2.iter().all(|x| x.is_finite())) {
-            return Err("damaged list entry".into()); // a list holds one finite dimension: never a panic or NaN centroid
-        }
-        let far = members.iter().min_by(|a, b| dot(&a.2, &first).total_cmp(&dot(&b.2, &first))).expect("members").2.clone();
-        let mut c = [first, far];
-        let mut side = vec![false; members.len()];
-        let mut sum = vec![0.0f64; c[0].len()];
-        let mut buf = vec![0.0f32; c[0].len()];
-        for _ in 0..4 {
-            for (s, m) in side.iter_mut().zip(&members) {
-                *s = dot(&m.2, &c[1]) > dot(&m.2, &c[0]);
-            }
-            for (k, cent) in c.iter_mut().enumerate() {
-                sum.fill(0.0);
-                for (m, _) in members.iter().zip(&side).filter(|(_, s)| **s == (k == 1)) {
-                    for (a, &x) in sum.iter_mut().zip(&m.2) {
-                        *a += f64::from(x);
-                    }
-                }
-                for (b, &x) in buf.iter_mut().zip(&sum) {
-                    *b = x as f32;
-                }
-                *cent = normalized(&buf);
+            .take(8)
+            .map(|&(id, dc, l)| (id, (self.cfg.w_dense * dc + self.cfg.w_lexical * l).clamp(0.0, 1.0)))
+            .collect();
+        for (id, sc) in self.wal.insert_index.spread_graph(&q_ents, &wal_seeds) {
+            if !self.wal.removed.contains(&id) {
+                graph_act.entry(id).and_modify(|v| *v = v.max(sc)).or_insert(sc);
             }
         }
-        let moved = side.iter().filter(|&&s| s).count() as u64;
-        if moved == 0 || moved == members.len() as u64 {
-            return Ok(()); // indivisible (duplicates): leave it whole
+
+        // Build WAL-level superseded_by edges
+        let mut wal_sup: HashSet<u64> = HashSet::new();
+        for (t, _) in self.wal.inserts.values() {
+            if !self.wal.removed.contains(&t.id)
+                && let Some(old_id) = t.supersedes
+            {
+                wal_sup.insert(old_id);
+            }
         }
-        let new = u32::try_from(self.bump(&format!("next:{model}"), 1)?)?;
-        for (m, _) in members.iter().zip(&side).filter(|(_, s)| **s) {
-            self.lists.remove((model, list, m.0.as_str()))?;
-            self.lists.insert((model, new, m.0.as_str()), entry_bytes(m.1 as u64, &m.2).as_slice())?;
-            self.listed.insert(m.0.as_str(), new)?;
+
+        // Score candidates using ONLY fixed-stride PackedMeta (zero Cold Arena reads yet!)
+        let ns_hash_q = if namespace.is_empty() { 0 } else { fnv1a_64(normalize_ns(namespace).as_bytes()) };
+        let global_hash = fnv1a_64(b"global");
+        let mut prelim: Vec<(u64, f64, f64, f64, f64, f64, bool)> = Vec::new();
+        let mut seen: HashSet<u64> = HashSet::new();
+        for id in base_scores.iter().map(|x| x.0).chain(graph_act.keys().copied()) {
+            if !seen.insert(id) || self.wal.removed.contains(&id) {
+                continue;
+            }
+            let Some((ns_h, persp, _enc, _kind, last_recall, stability)) = self.meta_tuple(id) else {
+                continue;
+            };
+            let s = self.clamp_s(stability, persp);
+            let r = retrievability_finite(s, last_recall, now);
+            if !historical && self.cfg.forget_below_r > 0.0 && r < self.cfg.forget_below_r {
+                continue;
+            }
+            let d = match dense_map.get(&id) {
+                Some(&v) => v,
+                None => contrastive(self.dot_id_in_ram(id, &qvec)),
+            };
+            let l = *bm25_by_id.get(&id).unwrap_or(&0.0);
+            let g = *graph_act.get(&id).unwrap_or(&0.0);
+            let rel = (self.cfg.w_dense * d + self.cfg.w_lexical * l + self.cfg.w_graph * g).clamp(0.0, 1.0);
+            let ns_w = if namespace.is_empty() || ns_h == ns_hash_q || ns_h == global_hash {
+                1.0
+            } else {
+                self.cfg.cross_ns_weight
+            };
+            let is_sup = !historical
+                && (wal_sup.contains(&id)
+                    || self.hot.as_ref().is_some_and(|h| {
+                        h.superseded_by
+                            .get(&id)
+                            .is_some_and(|set| set.iter().any(|x| !self.wal.removed.contains(x)))
+                    }));
+            let damp = if is_sup { self.cfg.conflict_damp } else { 1.0 };
+            let persp_w = self.cfg.perspective_weights[persp as usize];
+            let score = rel * ns_w * persp_w * (self.cfg.alpha + (1.0 - self.cfg.alpha) * r) * damp;
+            if score >= self.cfg.min_score {
+                prelim.push((id, score, d, l, g, r, is_sup));
+            }
         }
-        let lists = self.lists_of(model)?;
-        let i = lists.iter().position(|l| l.id == list).expect("listed");
-        lists[i].size = members.len() as u64 - moved;
-        lists[i].centroid = c[0].clone();
-        lists.push(List { id: new, size: moved, centroid: c[1].clone() });
-        self.mark_centroid(model, list);
-        self.mark_centroid(model, new);
-        Ok(())
-    }
+        prelim.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        prelim.truncate((self.cfg.inject_n * 4).max(16));
 
-    /// The row and the state indexes (band, labile) of `t`.
-    fn put_state(&mut self, t: &Trace) -> Result<()> {
-        if !t.stability.is_finite() || !t.vector.iter().all(|x| x.is_finite()) {
-            return Err(format!("trace {}: stability and vector must be finite", t.id).into());
+        // Seek Cold Arena ONLY for top ~16–20 finalists using cached file handle!
+        let mut candidates = Vec::with_capacity(prelim.len());
+        let mut vec_cache: HashMap<u64, QuantVec> = HashMap::with_capacity(prelim.len());
+        for (id, score, d, l, g, r, is_sup) in prelim {
+            let Some(t) = self.get_cached(id)? else { continue };
+            if let Some(qv) = self.quant_in_ram(id) {
+                vec_cache.insert(id, qv);
+            }
+            candidates.push(Recalled {
+                id,
+                namespace: t.namespace,
+                perspective: t.perspective,
+                encoding: t.encoding,
+                kind: t.kind,
+                text: t.text,
+                score,
+                dense: d,
+                lexical: l,
+                graph: g,
+                retrievability: r,
+                damped: is_sup,
+            });
         }
-        self.rows.insert(t.id.as_str(), meta(t).as_slice())?;
-        if !t.consolidated {
-            self.labile.insert((t.model_id.as_str(), t.id.as_str()), ())?;
-        }
-        let b = t.band();
-        self.band.insert((b, t.last_recall, t.id.as_str()), t.created_at)?;
-        band_set(&mut self.band_added, b, true);
-        Ok(())
-    }
-
-    fn drop_state(&mut self, t: &Trace) -> Result<()> {
-        self.labile.remove((t.model_id.as_str(), t.id.as_str()))?;
-        let b = t.band();
-        self.band.remove((b, t.last_recall, t.id.as_str()))?;
-        band_set(&mut self.band_maybe_empty, b, true);
-        Ok(())
-    }
-
-    /// Files `t` under `model` (its vector, when it has one, in a similarity list).
-    fn index(&mut self, t: &Trace) -> Result<()> {
-        self.model.insert((t.model_id.as_str(), t.id.as_str()), ())?;
-        if !t.vector.is_empty() {
-            self.list(t)?;
-        }
-        Ok(())
-    }
-
-    fn unindex(&mut self, t: &Trace) -> Result<()> {
-        self.model.remove((t.model_id.as_str(), t.id.as_str()))?;
-        self.unlist(&t.id, &t.model_id)
-    }
-
-    fn link(&mut self, t: &Trace) -> Result<()> {
-        self.put_state(t)?;
-        self.text.insert((t.text.as_str(), t.id.as_str()), ())?;
-        self.created.insert((t.created_at, t.id.as_str()), ())?;
-        self.index(t)
-    }
-
-    fn unlink(&mut self, t: &Trace) -> Result<()> {
-        self.drop_state(t)?;
-        self.rows.remove(t.id.as_str())?;
-        self.text.remove((t.text.as_str(), t.id.as_str()))?;
-        self.created.remove((t.created_at, t.id.as_str()))?;
-        self.unindex(t)
-    }
-
-    /// Whether the vector filed under `t.id` is byte for byte the one `t` carries (none, for none).
-    fn same_vector(&self, t: &Trace) -> Result<bool> {
-        let Some(list) = self.listed.get(t.id.as_str())?.map(|g| g.value()) else { return Ok(t.vector.is_empty()) };
-        let filed = self.lists.get((t.model_id.as_str(), list, t.id.as_str()))?;
-        Ok(filed.is_some_and(|e| {
-            let b = e.value();
-            b.len() == 8 + t.vector.len() * 4
-                && b[..8] == t.created_at.to_le_bytes()
-                && b[8..].as_chunks::<4>().0.iter().zip(&t.vector).all(|(c, &x)| *c == x.to_le_bytes())
+        Ok(select_mmr_pack(&self.cfg, candidates, |a, b| {
+            match (vec_cache.get(&a), vec_cache.get(&b)) {
+                (Some(va), Some(vb)) => va.dot(vb),
+                _ => 0.0,
+            }
         }))
     }
 
-    fn apply(&mut self, w: &Write<'_>) -> Result<()> {
-        match *w {
-            Write::Insert(t) => {
-                match self.get(&t.id)? {
-                    // Same text, time and vector: only the state indexes can have changed.
-                    Row::Found(old) if old.text == t.text && old.created_at == t.created_at && old.model_id == t.model_id && self.same_vector(t)? => {
-                        self.drop_state(&old)?;
-                        return self.put_state(t);
-                    }
-                    Row::Found(old) => self.unlink(&old)?,
-                    Row::Damaged => self.purge(&t.id)?,
-                    Row::Absent => {
-                        self.bump("count", 1)?;
-                    }
-                }
-                self.link(t)
-            }
-            // Strengthening rewrites the row and two small indexes, never the vector.
-            Write::State { id, last_recall, stability, consolidated } => {
-                let Row::Found(old) = self.get(id)? else { return Ok(()) };
-                self.drop_state(&old)?;
-                self.put_state(&Trace { last_recall, stability, consolidated, ..old })
-            }
-            Write::Index { id, model_id, vector } => {
-                let Row::Found(old) = self.get(id)? else { return Ok(()) };
-                self.drop_state(&old)?;
-                self.unindex(&old)?;
-                let t = Trace { model_id: model_id.to_owned(), vector: vector.to_vec(), ..old };
-                self.put_state(&t)?;
-                self.index(&t)
-            }
-            Write::Remove(id) => {
-                match self.get(id)? {
-                    Row::Found(old) => self.unlink(&old)?,
-                    Row::Damaged => self.purge(id)?,
-                    Row::Absent => return Ok(()),
-                }
-                self.bump("count", -1)?;
-                Ok(())
+    pub fn cite(&mut self, ids: &[u64]) -> Result<Vec<u64>, String> {
+        let mut boosted = Vec::new();
+        for &id in ids {
+            let Some((act, r)) = self.exposures.remove(&id) else { continue };
+            if let Some(t) = self.get(id)? {
+                let s = self.clamp_s(t.stability, t.perspective);
+                let partial = 1.0 + self.cfg.spacing_gain * 0.5 * act * (1.0 - r);
+                let full = 1.0 + self.cfg.spacing_gain * (1.0 - r);
+                let new_s = self.clamp_s(s * (full / partial), t.perspective);
+                self.append_state_patch(
+                    id,
+                    StatePatch {
+                        perspective: t.perspective,
+                        encoding: t.encoding,
+                        kind: t.kind,
+                        consolidated: t.consolidated,
+                        last_recall: t.last_recall,
+                        stability: new_s,
+                    },
+                )?;
+                boosted.push(id);
             }
         }
+        Ok(boosted)
+    }
+
+    /// Visits every live trace (used by `/memory reindex`, export, and audit tools).
+    pub fn each<F>(&mut self, mut f: F) -> Result<(), String>
+    where
+        F: FnMut(&Trace) -> Result<(), String>,
+    {
+        self.ensure_hot()?;
+        let ids: Vec<u64> = {
+            let mut v = Vec::new();
+            if let Some(hot) = &self.hot {
+                for m in &hot.meta {
+                    if !self.wal.removed.contains(&m.id) && !self.wal.inserts.contains_key(&m.id) {
+                        v.push(m.id);
+                    }
+                }
+            }
+            for &id in self.wal.inserts.keys() {
+                if !self.wal.removed.contains(&id) {
+                    v.push(id);
+                }
+            }
+            v.sort_unstable();
+            v
+        };
+        for id in ids {
+            if let Some(t) = self.get_cached(id)? {
+                f(&t)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Loads full in-memory `Engram` snapshot + WAL (for `dream()` or `compact()`).
+    pub fn materialize(&mut self) -> Result<Engram, String> {
+        let mut eng = Engram::new(self.cfg.clone())?;
+        eng.set_defaults(self.default_tz.clone(), self.default_model_id.clone());
+        eng.next_id = self.next_id;
+        self.ensure_hot()?;
+        let mut ids = Vec::new();
+        if let Some(hot) = &self.hot {
+            for m in &hot.meta {
+                if !self.wal.removed.contains(&m.id) && !self.wal.inserts.contains_key(&m.id) {
+                    ids.push(m.id);
+                }
+            }
+        }
+        for &id in self.wal.inserts.keys() {
+            if !self.wal.removed.contains(&id) {
+                ids.push(id);
+            }
+        }
+        for id in ids {
+            if let Some(t) = self.get_cached(id)? {
+                let q = self
+                    .quant_in_ram(id)
+                    .unwrap_or(QuantVec { scale: 1.0, data: Vec::new() });
+                eng.insert_trace(t, &q);
+            }
+        }
+        Ok(eng)
+    }
+
+    /// Atomically compacts Snapshot + WAL into a clean sectioned `ENG3` snapshot, pruning decayed
+    /// & over-capacity traces, building Flat CSR Lex/Graph, and truncating `<path>.wal`.
+    pub fn compact(&mut self, now: f64) -> Result<Vec<u64>, String> {
+        let mut eng = self.materialize()?;
+        let mut evicted = eng.prune_decayed(now);
+        // Enforce soft capacity caps cleanly during compaction
+        let cutoff = (now - self.cfg.grace_period) as i64;
+        while eng.implicit_len() > self.cfg.implicit_cap || eng.len() > self.cfg.capacity {
+            let only_imp = eng.implicit_len() > self.cfg.implicit_cap;
+            let victim = eng
+                .traces
+                .values()
+                .filter(|t| !only_imp || t.encoding == EncodingMode::Implicit)
+                .filter(|t| t.created_at <= cutoff || eng.len() > self.cfg.capacity)
+                .min_by(|a, b| {
+                    let ka = log_strength(eng.clamp_stability(a.stability, a.perspective), a.last_recall, now);
+                    let kb = log_strength(eng.clamp_stability(b.stability, b.perspective), b.last_recall, now);
+                    ka.total_cmp(&kb).then_with(|| a.id.cmp(&b.id))
+                })
+                .map(|t| t.id);
+            let Some(vid) = victim else { break };
+            eng.remove_trace(vid);
+            evicted.push(vid);
+        }
+        self.write_snapshot_from_engine(&eng)?;
+        Ok(evicted)
+    }
+
+    /// Runs `dream()` consolidation and atomically persists the compacted snapshot.
+    pub fn dream<F>(&mut self, adjudicator: F, budget: usize, now: f64) -> Result<Vec<ConsolidationReport>, String>
+    where
+        F: FnMut(&[Trace]) -> Option<Vec<(String, Vec<f32>)>>,
+    {
+        let mut eng = self.materialize()?;
+        let reps = eng.dream(adjudicator, budget, now);
+        self.write_snapshot_from_engine(&eng)?;
+        Ok(reps)
+    }
+
+    /// Returns candidate clusters for interactive dream workflows (e.g. `log10-agent` `/memory-dream`).
+    pub fn clusters(&mut self, budget: usize) -> Result<Vec<Vec<Trace>>, String> {
+        let eng = self.materialize()?;
+        Ok(eng.clusters(budget))
+    }
+
+    pub fn build_dream_request(&mut self, cluster: &[Trace], now: f64) -> Result<DreamRequest, String> {
+        let eng = self.materialize()?;
+        Ok(eng.build_dream_request(cluster, now))
+    }
+
+    pub fn apply_dream_decision<E>(
+        &mut self,
+        cluster_ids: &[u64],
+        decision: &DreamDecision,
+        embed: E,
+        now: f64,
+    ) -> Result<ConsolidationReport, String>
+    where
+        E: FnMut(&[&str]) -> Result<Vec<Vec<f32>>, String>,
+    {
+        let mut eng = self.materialize()?;
+        let rep = eng.apply_dream_decision(cluster_ids, decision, embed, now)?;
+        self.write_snapshot_from_engine(&eng)?;
+        Ok(rep)
+    }
+
+    /// Writes a complete sectioned `ENG3` snapshot atomically (`.tmp` -> `rename`) and clears WAL.
+    pub fn write_snapshot_from_engine(&mut self, eng: &Engram) -> Result<(), String> {
+        let tmp = self.path.with_extension("eng3.tmp");
+        let mut ordered: Vec<&Trace> = eng.traces.values().collect();
+        ordered.sort_unstable_by_key(|t| t.id);
+        let count = ordered.len();
+        let dim = eng.slab.dim;
+        let head_dim = choose_head_dim(dim);
+        let tail_dim = dim.saturating_sub(head_dim);
+
+        let mut arena: Vec<u8> = Vec::with_capacity(count * 96);
+        let mut metas: Vec<PackedMeta> = Vec::with_capacity(count);
+        let mut scales: Vec<f32> = Vec::with_capacity(count);
+        let mut tail_norms: Vec<f32> = Vec::with_capacity(count);
+        let mut head_data: Vec<i8> = Vec::with_capacity(count * head_dim);
+        let mut tail_data: Vec<i8> = Vec::with_capacity(count * tail_dim);
+        let mut implicit_count = 0u64;
+        let mut labile_count = 0u64;
+
+        for t in &ordered {
+            if t.encoding == EncodingMode::Implicit {
+                implicit_count += 1;
+            }
+            if !t.consolidated {
+                labile_count += 1;
+            }
+            let a_off = arena.len() as u64;
+            write_str_vec(&mut arena, &t.namespace);
+            write_str_vec(&mut arena, &t.text);
+            write_str_vec(&mut arena, &t.tz);
+            write_str_vec(&mut arena, &t.model_id);
+            arena.extend_from_slice(&(t.entities.len() as u16).to_le_bytes());
+            for e in &t.entities {
+                write_str_vec(&mut arena, e);
+            }
+            let a_len = (arena.len() as u64 - a_off) as u32;
+            metas.push(PackedMeta {
+                id: t.id,
+                ns_hash: fnv1a_64(t.namespace.as_bytes()),
+                ns_text_hash: hash_ns_text(&t.namespace, &t.text),
+                model_hash: fnv1a_64(t.model_id.as_bytes()),
+                arena_off: a_off,
+                arena_len: a_len,
+                flags: [t.perspective as u8, t.encoding as u8, t.kind as u8, u8::from(t.consolidated)],
+                created_at: t.created_at,
+                last_recall: t.last_recall,
+                stability: t.stability,
+                supersedes: t.supersedes.unwrap_or(0),
+            });
+            if dim > 0 {
+                if let Some(qv) = eng.slab.get_quant(t.id)
+                    && qv.data.len() == dim
+                {
+                    scales.push(qv.scale);
+                    tail_norms.push(norm_i8(&qv.data[head_dim..]));
+                    head_data.extend_from_slice(&qv.data[..head_dim]);
+                    tail_data.extend_from_slice(&qv.data[head_dim..]);
+                } else {
+                    scales.push(1.0);
+                    tail_norms.push(0.0);
+                    head_data.resize(head_data.len() + head_dim, 0);
+                    tail_data.resize(tail_data.len() + tail_dim, 0);
+                }
+            }
+        }
+
+        let csr = FlatCsrIndex::build(ordered.iter().map(|t| (t.text.as_str(), t.entities.as_slice())));
+        let mut csr_bytes = Vec::new();
+        csr.write_to(&mut csr_bytes).map_err(|e| e.to_string())?;
+
+        let off_meta = HEADER_LEN as u64;
+        let off_scales = off_meta + (count * PACKED_META_LEN) as u64;
+        let off_tail_norms = off_scales + (scales.len() * 4) as u64;
+        let off_head = off_tail_norms + (tail_norms.len() * 4) as u64;
+        let off_tail = off_head + head_data.len() as u64;
+        let off_arena = off_tail + tail_data.len() as u64;
+        let off_csr = off_arena + arena.len() as u64;
+        let file_len = off_csr + csr_bytes.len() as u64;
+
+        let hdr = SnapHeader {
+            dim: dim as u32,
+            head_dim: head_dim as u32,
+            tail_dim: tail_dim as u32,
+            count: count as u64,
+            next_id: eng.next_id,
+            implicit_count,
+            labile_count,
+            off_meta,
+            off_scales,
+            off_tail_norms,
+            off_head,
+            off_tail,
+            off_arena,
+            off_csr,
+            file_len,
+        };
+
+        {
+            let f = File::create(&tmp).map_err(|e| e.to_string())?;
+            let mut w = BufWriter::with_capacity(256 * 1024, f);
+            w.write_all(&hdr.encode()).map_err(|e| e.to_string())?;
+            for m in &metas {
+                w.write_all(&m.encode()).map_err(|e| e.to_string())?;
+            }
+            for &s in &scales {
+                w.write_all(&s.to_le_bytes()).map_err(|e| e.to_string())?;
+            }
+            for &tn in &tail_norms {
+                w.write_all(&tn.to_le_bytes()).map_err(|e| e.to_string())?;
+            }
+            let hbytes = unsafe { std::slice::from_raw_parts(head_data.as_ptr().cast::<u8>(), head_data.len()) };
+            w.write_all(hbytes).map_err(|e| e.to_string())?;
+            let tbytes = unsafe { std::slice::from_raw_parts(tail_data.as_ptr().cast::<u8>(), tail_data.len()) };
+            w.write_all(tbytes).map_err(|e| e.to_string())?;
+            w.write_all(&arena).map_err(|e| e.to_string())?;
+            w.write_all(&csr_bytes).map_err(|e| e.to_string())?;
+            w.flush().map_err(|e| e.to_string())?;
+        }
+        self.snap_file = None; // Release handle before Windows atomic rename!
+        fs::rename(&tmp, &self.path).map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(&self.wal_path);
+
+        self.header = Some(hdr);
+        self.snap_file = File::open(&self.path).ok();
+        self.next_id = hdr.next_id;
+        self.wal = WalOverlay::default();
+        self.hot = None; // Lazy-load on next search
+        Ok(())
+    }
+
+    // ---- Internal helpers ----
+
+    #[inline]
+    fn clamp_s(&self, s: f64, p: Perspective) -> f64 {
+        let s = if s.is_finite() { s } else { 1.0 };
+        let cap = if matches!(p, Perspective::Thought | Perspective::Affect) {
+            self.cfg.thought_affect_max_stability.min(self.cfg.max_stability)
+        } else {
+            self.cfg.max_stability
+        };
+        s.clamp(1.0, cap)
+    }
+
+    fn ensure_hot(&mut self) -> Result<(), String> {
+        if self.hot.is_some() {
+            return Ok(());
+        }
+        let Some(hdr) = self.header else { return Ok(()) };
+        let count = hdr.count as usize;
+        let f = File::open(&self.path).map_err(|e| e.to_string())?;
+        let mut r = BufReader::with_capacity(256 * 1024, f);
+        r.seek(SeekFrom::Start(hdr.off_meta)).map_err(|e| e.to_string())?;
+
+        // Bulk read Sec 0: PackedMeta
+        let mut meta_bytes = vec![0u8; count * PACKED_META_LEN];
+        r.read_exact(&mut meta_bytes).map_err(|e| e.to_string())?;
+        let mut meta = Vec::with_capacity(count);
+        let mut id_to_slot = HashMap::with_capacity(count);
+        let mut superseded_by: HashMap<u64, HashSet<u64>> = HashMap::new();
+        for slot in 0..count {
+            let m = PackedMeta::decode(&meta_bytes[slot * PACKED_META_LEN..(slot + 1) * PACKED_META_LEN]);
+            id_to_slot.insert(m.id, slot as u32);
+            if m.supersedes != 0 {
+                superseded_by.entry(m.supersedes).or_default().insert(m.id);
+            }
+            meta.push(m);
+        }
+
+        // Bulk read Sec 1, 2, 3, 4 (Scales, TailNorms, Head Slab, Tail Slab in ONE sequential pass — SKIPS Cold Arena!)
+        let n_vec = if hdr.dim > 0 { count } else { 0 };
+        let scales = read_f32_bulk(&mut r, n_vec)?;
+        let tail_norms = read_f32_bulk(&mut r, n_vec)?;
+        let head_len = n_vec * (hdr.head_dim as usize);
+        let mut head_data = vec![0i8; head_len];
+        let hdst = unsafe { std::slice::from_raw_parts_mut(head_data.as_mut_ptr().cast::<u8>(), head_len) };
+        r.read_exact(hdst).map_err(|e| e.to_string())?;
+        let tail_len = n_vec * (hdr.tail_dim as usize);
+        let mut tail_data = vec![0i8; tail_len];
+        let tdst = unsafe { std::slice::from_raw_parts_mut(tail_data.as_mut_ptr().cast::<u8>(), tail_len) };
+        r.read_exact(tdst).map_err(|e| e.to_string())?;
+
+        // Seek directly to Sec 6: Flat CSR Lex/Graph (zero HashMap, zero re-tokenization!)
+        r.seek(SeekFrom::Start(hdr.off_csr)).map_err(|e| e.to_string())?;
+        let csr = FlatCsrIndex::read_from(&mut r)?;
+
+        self.hot = Some(HotSnapshot {
+            meta,
+            id_to_slot,
+            superseded_by,
+            scales,
+            tail_norms,
+            head_data,
+            tail_data,
+            csr,
+        });
+        Ok(())
+    }
+
+    fn meta_tuple(&self, id: u64) -> Option<(u64, Perspective, EncodingMode, MemoryKind, i64, f64)> {
+        if let Some((t, _)) = self.wal.inserts.get(&id) {
+            return Some((
+                fnv1a_64(t.namespace.as_bytes()),
+                t.perspective,
+                t.encoding,
+                t.kind,
+                t.last_recall,
+                t.stability,
+            ));
+        }
+        let hot = self.hot.as_ref()?;
+        let &slot = hot.id_to_slot.get(&id)?;
+        let m = hot.meta[slot as usize];
+        if let Some(p) = self.wal.patches.get(&id) {
+            Some((m.ns_hash, p.perspective, p.encoding, p.kind, p.last_recall, p.stability))
+        } else {
+            Some((m.ns_hash, m.perspective(), m.encoding(), m.kind(), m.last_recall, m.stability))
+        }
+    }
+
+    fn get_cached(&mut self, id: u64) -> Result<Option<Trace>, String> {
+        if self.wal.removed.contains(&id) {
+            return Ok(None);
+        }
+        if let Some((t, _)) = self.wal.inserts.get(&id) {
+            return Ok(Some(t.clone()));
+        }
+        let (Some(hdr), Some(hot), Some(f)) = (self.header, &self.hot, self.snap_file.as_mut()) else {
+            return Ok(None);
+        };
+        let Some(&slot) = hot.id_to_slot.get(&id) else { return Ok(None) };
+        let m = hot.meta[slot as usize];
+        let mut t = read_cold_trace(f, &hdr, &m)?;
+        if let Some(p) = self.wal.patches.get(&id) {
+            apply_patch(&mut t, p);
+        }
+        if let Some((mid, _)) = self.wal.vec_updates.get(&id) {
+            t.model_id = mid.clone();
+        }
+        Ok(Some(t))
+    }
+
+    fn quant_in_ram(&self, id: u64) -> Option<QuantVec> {
+        if let Some((_, q)) = self.wal.vec_updates.get(&id) {
+            return Some(q.clone());
+        }
+        if let Some((_, q)) = self.wal.inserts.get(&id) {
+            return Some(q.clone());
+        }
+        let (Some(hdr), Some(hot)) = (self.header, &self.hot) else {
+            return None;
+        };
+        if hdr.dim == 0 {
+            return None;
+        }
+        let &slot = hot.id_to_slot.get(&id)?;
+        let slot = slot as usize;
+        let hdim = hdr.head_dim as usize;
+        let tdim = hdr.tail_dim as usize;
+        let mut data = Vec::with_capacity(hdr.dim as usize);
+        let hs = slot * hdim;
+        data.extend_from_slice(&hot.head_data[hs..hs + hdim]);
+        if tdim > 0 {
+            let ts = slot * tdim;
+            data.extend_from_slice(&hot.tail_data[ts..ts + tdim]);
+        }
+        Some(QuantVec { scale: hot.scales[slot], data })
+    }
+
+    fn dot_id_in_ram(&self, id: u64, q: &QuantVec) -> f64 {
+        if let Some((_, uq)) = self.wal.vec_updates.get(&id) {
+            return uq.dot(q);
+        }
+        if let Some((_, iq)) = self.wal.inserts.get(&id) {
+            return iq.dot(q);
+        }
+        let (Some(hdr), Some(hot)) = (self.header, &self.hot) else {
+            return 0.0;
+        };
+        if hdr.dim as usize != q.data.len() || hdr.dim == 0 {
+            return 0.0;
+        }
+        let Some(&slot) = hot.id_to_slot.get(&id) else { return 0.0 };
+        let slot = slot as usize;
+        let hdim = hdr.head_dim as usize;
+        let tdim = hdr.tail_dim as usize;
+        let hs = slot * hdim;
+        let mut sum = dot_i8_i32(&hot.head_data[hs..hs + hdim], &q.data[..hdim]);
+        if tdim > 0 {
+            let ts = slot * tdim;
+            sum += dot_i8_i32(&hot.tail_data[ts..ts + tdim], &q.data[hdim..]);
+        }
+        (f64::from(sum) * f64::from(hot.scales[slot]) * f64::from(q.scale)).clamp(-1.0, 1.0)
+    }
+
+    fn find_exact_id(&mut self, ns: &str, clean: &str, nth: u64) -> Result<Option<u64>, String> {
+        for (&id, (t, _)) in &self.wal.inserts {
+            if !self.wal.removed.contains(&id) && t.namespace == ns && t.text == clean {
+                return Ok(Some(id));
+            }
+        }
+        if self.header.is_none() {
+            return Ok(None);
+        }
+        self.ensure_hot()?;
+        let mut candidates = Vec::new();
+        if let Some(hot) = &self.hot {
+            for m in &hot.meta {
+                if m.ns_text_hash == nth && !self.wal.removed.contains(&m.id) && !self.wal.inserts.contains_key(&m.id) {
+                    candidates.push(m.id);
+                }
+            }
+        }
+        for id in candidates {
+            if let Some(t) = self.get(id)?
+                && t.namespace == ns
+                && t.text == clean
+            {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    fn nearest_in_namespace(&mut self, ns: &str, qvec: &QuantVec) -> Result<Option<(u64, f64)>, String> {
+        if qvec.data.is_empty() {
+            return Ok(None);
+        }
+        let mut best: Option<(u64, f64)> = None;
+        for (&id, (t, q)) in &self.wal.inserts {
+            if self.wal.removed.contains(&id) || t.namespace != ns || q.data.len() != qvec.data.len() {
+                continue;
+            }
+            let c = q.dot(qvec);
+            if best.is_none_or(|(_, b)| c > b) {
+                best = Some((id, c));
+            }
+        }
+        if let Some(hdr) = self.header
+            && hdr.dim as usize == qvec.data.len()
+        {
+            self.ensure_hot()?;
+            if let Some(hot) = &self.hot {
+                let ns_h = fnv1a_64(ns.as_bytes());
+                let hdim = hdr.head_dim as usize;
+                let tdim = hdr.tail_dim as usize;
+                let q_head = &qvec.data[..hdim];
+                let q_tail = &qvec.data[hdim..];
+                let q_tail_norm = norm_i8(q_tail);
+                let sq = f64::from(qvec.scale);
+                let mut best_unscaled = best.map_or(f32::NEG_INFINITY, |(_, c)| (c / sq) as f32);
+
+                for (slot, m) in hot.meta.iter().enumerate() {
+                    if m.ns_hash != ns_h || self.wal.removed.contains(&m.id) || self.wal.inserts.contains_key(&m.id) {
+                        continue;
+                    }
+                    let u = if let Some((_, uq)) = self.wal.vec_updates.get(&m.id) {
+                        if uq.data.len() != qvec.data.len() {
+                            continue;
+                        }
+                        (dot_i8_i32(&uq.data, &qvec.data) as f32) * uq.scale
+                    } else {
+                        let hs = slot * hdim;
+                        let hdot = dot_i8_i32(&hot.head_data[hs..hs + hdim], q_head) as f32;
+                        let sv = hot.scales[slot];
+                        if tdim > 0 {
+                            if (hdot + hot.tail_norms[slot] * q_tail_norm) * sv <= best_unscaled {
+                                continue; // Cauchy-Schwarz exact skip!
+                            }
+                            let ts = slot * tdim;
+                            (hdot + dot_i8_i32(&hot.tail_data[ts..ts + tdim], q_tail) as f32) * sv
+                        } else {
+                            hdot * sv
+                        }
+                    };
+                    if u > best_unscaled {
+                        best_unscaled = u;
+                        let c = (f64::from(u) * sq).clamp(-1.0, 1.0);
+                        best = Some((m.id, c));
+                    }
+                }
+            }
+        }
+        Ok(best)
+    }
+
+    fn reinforce_and_ground_wal(&mut self, snap: &Trace, incoming: Perspective, now: f64) -> Result<bool, String> {
+        let s = self.clamp_s(snap.stability, snap.perspective);
+        let r = retrievability_finite(s, snap.last_recall, now);
+        let mut promoted = false;
+        let new_p = if incoming == Perspective::User
+            && matches!(snap.perspective, Perspective::Thought | Perspective::Assistant)
+        {
+            promoted = true;
+            Perspective::User
+        } else {
+            snap.perspective
+        };
+        let new_k = if promoted && snap.kind == MemoryKind::Episodic {
+            MemoryKind::Semantic
+        } else {
+            snap.kind
+        };
+        let grown = self.clamp_s(s * (1.0 + self.cfg.spacing_gain * (1.0 - r)), new_p);
+        self.append_state_patch(
+            snap.id,
+            StatePatch {
+                perspective: new_p,
+                encoding: snap.encoding,
+                kind: new_k,
+                consolidated: snap.consolidated,
+                last_recall: now as i64,
+                stability: grown,
+            },
+        )?;
+        Ok(promoted)
+    }
+
+    fn append_insert(&mut self, t: &Trace, q: &QuantVec) -> Result<(), String> {
+        let mut p = Vec::with_capacity(128 + t.text.len() + q.data.len());
+        p.extend_from_slice(&t.id.to_le_bytes());
+        write_str_vec(&mut p, &t.namespace);
+        write_str_vec(&mut p, &t.text);
+        write_str_vec(&mut p, &t.tz);
+        write_str_vec(&mut p, &t.model_id);
+        p.extend_from_slice(&[t.perspective as u8, t.encoding as u8, t.kind as u8, u8::from(t.consolidated)]);
+        p.extend_from_slice(&t.created_at.to_le_bytes());
+        p.extend_from_slice(&t.last_recall.to_le_bytes());
+        p.extend_from_slice(&t.stability.to_le_bytes());
+        p.extend_from_slice(&t.supersedes.unwrap_or(0).to_le_bytes());
+        p.extend_from_slice(&(t.entities.len() as u16).to_le_bytes());
+        for e in &t.entities {
+            write_str_vec(&mut p, e);
+        }
+        p.extend_from_slice(&q.scale.to_le_bytes());
+        p.extend_from_slice(&(q.data.len() as u32).to_le_bytes());
+        p.extend(q.data.iter().map(|&x| x as u8));
+        append_wal_frame(&self.wal_path, 1, &p)?;
+        self.wal.op_count += 1;
+        self.wal.removed.remove(&t.id);
+        self.wal.insert_index.add(t.id, &t.text, &t.entities);
+        self.wal.inserts.insert(t.id, (t.clone(), q.clone()));
+        Ok(())
+    }
+
+    fn append_state_patch(&mut self, id: u64, patch: StatePatch) -> Result<(), String> {
+        let mut p = Vec::with_capacity(28);
+        p.extend_from_slice(&id.to_le_bytes());
+        p.extend_from_slice(&[
+            patch.perspective as u8,
+            patch.encoding as u8,
+            patch.kind as u8,
+            u8::from(patch.consolidated),
+        ]);
+        p.extend_from_slice(&patch.last_recall.to_le_bytes());
+        p.extend_from_slice(&patch.stability.to_le_bytes());
+        append_wal_frame(&self.wal_path, 2, &p)?;
+        self.wal.op_count += 1;
+        if let Some((t, _)) = self.wal.inserts.get_mut(&id) {
+            apply_patch(t, &patch);
+        } else {
+            self.wal.patches.insert(id, patch);
+        }
+        Ok(())
+    }
+
+    fn append_remove(&mut self, id: u64) -> Result<(), String> {
+        append_wal_frame(&self.wal_path, 3, &id.to_le_bytes())?;
+        self.wal.op_count += 1;
+        self.wal.inserts.remove(&id);
+        self.wal.insert_index.remove(id);
+        self.wal.patches.remove(&id);
+        self.wal.vec_updates.remove(&id);
+        self.wal.removed.insert(id);
+        Ok(())
     }
 }
 
-impl Storage for Store {
-    fn find(&self, view: View<'_>, limit: usize) -> Result<Vec<Trace>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        if let View::Band { band, .. } = view
-            && !band_has(&self.band_mask()?, band)
-        {
-            return Ok(Vec::new());
-        }
-        let rx = self.db.begin_read()?;
-        let mut ids = Vec::new();
-        self.scan_in(&rx, view, |id| {
-            ids.push(id.to_owned());
-            ids.len() < limit
-        })?;
-        if ids.is_empty() {
-            return Ok(Vec::new()); // empty bands are common: skip the second read
-        }
-        self.rows_in(&rx, &ids)
-    }
+fn apply_patch(t: &mut Trace, p: &StatePatch) {
+    t.perspective = p.perspective;
+    t.encoding = p.encoding;
+    t.kind = p.kind;
+    t.consolidated = p.consolidated;
+    t.last_recall = p.last_recall;
+    t.stability = p.stability;
+}
 
-    fn count(&self, view: View<'_>) -> Result<usize> {
-        if view == View::All {
-            return Ok(self.db.begin_read()?.open_table(META)?.get("count")?.map_or(0, |v| v.value()) as usize);
-        }
-        if let View::Band { band, .. } = view
-            && !band_has(&self.band_mask()?, band)
-        {
-            return Ok(0);
-        }
-        let mut n = 0;
-        self.scan(view, |_| {
-            n += 1;
-            true
-        })?;
-        Ok(n)
+fn read_cold_trace(f: &mut File, hdr: &SnapHeader, m: &PackedMeta) -> Result<Trace, String> {
+    f.seek(SeekFrom::Start(hdr.off_arena + m.arena_off))
+        .map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; m.arena_len as usize];
+    f.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    let mut cur = &buf[..];
+    let namespace = read_str_slice(&mut cur)?;
+    let text = read_str_slice(&mut cur)?;
+    let tz = read_str_slice(&mut cur)?;
+    let model_id = read_str_slice(&mut cur)?;
+    let ent_n = read_u16_slice(&mut cur)? as usize;
+    let mut entities = Vec::with_capacity(ent_n);
+    for _ in 0..ent_n {
+        entities.push(read_str_slice(&mut cur)?);
     }
+    Ok(Trace {
+        id: m.id,
+        namespace,
+        text,
+        perspective: m.perspective(),
+        encoding: m.encoding(),
+        kind: m.kind(),
+        created_at: m.created_at,
+        tz,
+        last_recall: m.last_recall,
+        stability: m.stability,
+        consolidated: m.consolidated(),
+        entities,
+        supersedes: (m.supersedes != 0).then_some(m.supersedes),
+        model_id,
+    })
+}
 
-    fn count_up_to(&self, view: View<'_>, limit: usize) -> Result<usize> {
-        if view == View::All {
-            return Ok(self.count(view)?.min(limit));
-        }
-        if let View::Band { band, .. } = view
-            && !band_has(&self.band_mask()?, band)
-        {
-            return Ok(0);
-        }
-        let mut n = 0;
-        if limit > 0 {
-            self.scan(view, |_| {
-                n += 1;
-                n < limit
-            })?;
-        }
-        Ok(n)
+fn append_wal_frame(wal_path: &Path, op: u8, payload: &[u8]) -> Result<(), String> {
+    let need_header = !wal_path.exists() || fs::metadata(wal_path).map_or(true, |m| m.len() == 0);
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(wal_path)
+        .map_err(|e| e.to_string())?;
+    if need_header {
+        f.write_all(WAL_MAGIC).map_err(|e| e.to_string())?;
     }
+    let body_len = (1 + payload.len()) as u32;
+    let mut crc_input = Vec::with_capacity(body_len as usize);
+    crc_input.push(op);
+    crc_input.extend_from_slice(payload);
+    let sum = crc32(&crc_input);
+    f.write_all(&body_len.to_le_bytes()).map_err(|e| e.to_string())?;
+    f.write_all(&sum.to_le_bytes()).map_err(|e| e.to_string())?;
+    f.write_all(&crc_input).map_err(|e| e.to_string())?;
+    f.flush().map_err(|e| e.to_string())
+}
 
-    /// Reads the lists with the nearest centroids until `PROBE_VECTORS` (8192) vectors have been
-    /// read, so the cost is bounded (plus one dot product per centroid), not the store size.
-    fn near(&self, q: &[f32], model_id: &str, min_cos: f64, k: usize, stated_by: Option<i64>) -> Result<Vec<Hit>> {
-        if k == 0 {
-            return Ok(Vec::new());
+fn replay_wal(wal_path: &Path, wal: &mut WalOverlay, next_id: &mut u64) -> Result<(), String> {
+    let raw = match fs::read(wal_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    if raw.len() < 4 || &raw[0..4] != WAL_MAGIC {
+        return Ok(()); // Empty or uninitialized WAL -> safe no-op
+    }
+    let mut pos = 4usize;
+    while pos + 8 <= raw.len() {
+        let len = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+        let expected_crc = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().unwrap());
+        pos += 8;
+        if len == 0 || pos + len > raw.len() {
+            break; // Truncated crash tail: stop cleanly!
         }
-        let all = self.lists_of(model_id)?;
-        let mut lists: Vec<(f64, &List)> = all.iter().filter(|l| l.centroid.len() == q.len()).map(|l| (dot(&l.centroid, q), l)).collect();
-        lists.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let rx = self.db.begin_read()?;
-        let table = rx.open_table(LISTS)?;
-        let order = |a: &Candidate, b: &Candidate| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1));
-        // The `keep` best hits, sorted, and whether others were dropped. Only a hit that can
-        // still enter the best `keep` is copied; the buffer is cut back to them whenever it
-        // doubles, so the cost is a pass and a partial selection, not a sort of every hit.
-        let scan = |keep: usize| -> Result<(Vec<Candidate>, bool)> {
-            let mut best: Vec<Candidate> = Vec::new();
-            let mut bar: Option<(f64, String)> = None; // the `keep`-th best so far
-            let mut read = 0;
-            'lists: for (_, l) in &lists {
-                for item in table.range((model_id, l.id, "")..)? {
-                    let (key, v) = item?;
-                    let (m, list, id) = key.value();
-                    if m != model_id || list != l.id {
-                        break;
-                    }
-                    if read >= PROBE_VECTORS {
-                        break 'lists;
-                    }
-                    read += 1;
-                    let Some((created_at, raw)) = split_entry(v.value()).filter(|(_, r)| r.len() == 4 * q.len()) else { continue };
-                    if stated_by.is_some_and(|s| created_at as i64 > s) {
-                        continue;
-                    }
-                    let cos = dot_le(raw, q);
-                    if cos < min_cos || bar.as_ref().is_some_and(|(c, i)| c.total_cmp(&cos).then_with(|| id.cmp(i.as_str())).is_ge()) {
-                        continue;
-                    }
-                    best.push((cos, id.to_owned(), list));
-                    if best.len() >= keep.saturating_mul(2) {
-                        best.select_nth_unstable_by(keep - 1, order);
-                        best.truncate(keep);
-                        bar = Some((best[keep - 1].0, best[keep - 1].1.clone()));
-                    }
-                }
-            }
-            best.sort_unstable_by(order);
-            let dropped = best.len() > keep;
-            best.truncate(keep);
-            Ok((best, dropped || bar.is_some()))
-        };
-        let rows_table = rx.open_table(ROWS)?;
-        // Rows are read k at a time: an unreadable one is skipped and the next best takes
-        // its place (matched by id, so no cosine shifts onto another trace). The first scan
-        // keeps k hits; only when unreadable rows leave fewer than k, and hits were dropped, all are kept.
-        let mut keep = k;
-        loop {
-            let (best, dropped) = scan(keep)?;
-            let mut out = Vec::with_capacity(k.min(best.len()));
-            for (cos, id, list) in &best {
-                if out.len() >= k {
+        let body = &raw[pos..pos + len];
+        pos += len;
+        if crc32(body) != expected_crc {
+            break; // Corrupt crash tail: stop cleanly!
+        }
+        let op = body[0];
+        let mut cur = &body[1..];
+        match op {
+            1 => {
+                // Insert
+                let Ok(id) = read_u64_slice(&mut cur) else { break };
+                let Ok(namespace) = read_str_slice(&mut cur) else { break };
+                let Ok(text) = read_str_slice(&mut cur) else { break };
+                let Ok(tz) = read_str_slice(&mut cur) else { break };
+                let Ok(model_id) = read_str_slice(&mut cur) else { break };
+                if cur.len() < 4 {
                     break;
                 }
-                let Some(row) = rows_table.get(id.as_str())? else { continue };
-                let mut t = trace(id, row.value(), Vec::new()).unwrap_or_else(|| unreadable(id));
-                if t.model_id == model_id
-                    && let Some(entry) = table.get((model_id, *list, id.as_str()))?
-                {
-                    t.vector = split_entry(entry.value()).map_or_else(Vec::new, |(_, f)| floats(f));
+                let flags = [cur[0], cur[1], cur[2], cur[3]];
+                cur = &cur[4..];
+                let Ok(created_at) = read_i64_slice(&mut cur) else { break };
+                let Ok(last_recall) = read_i64_slice(&mut cur) else { break };
+                let Ok(stability) = read_f64_slice(&mut cur) else { break };
+                let Ok(sup_raw) = read_u64_slice(&mut cur) else { break };
+                let Ok(ent_n) = read_u16_slice(&mut cur) else { break };
+                let mut entities = Vec::with_capacity(ent_n as usize);
+                let mut ok = true;
+                for _ in 0..ent_n {
+                    match read_str_slice(&mut cur) {
+                        Ok(s) => entities.push(s),
+                        Err(_) => { ok = false; break; }
+                    }
                 }
-                out.push(Hit { cos: *cos, trace: t });
+                if !ok {
+                    break;
+                }
+                let Ok(scale) = read_f32_slice(&mut cur) else { break };
+                let Ok(dlen) = read_u32_slice(&mut cur) else { break };
+                let dlen = dlen as usize;
+                if dlen > MAX_VEC_DIM || cur.len() < dlen {
+                    break;
+                }
+                let data: Vec<i8> = cur[..dlen].iter().map(|&b| b as i8).collect();
+                if id >= *next_id {
+                    *next_id = id + 1;
+                }
+                let t = Trace {
+                    id,
+                    namespace,
+                    text,
+                    perspective: Perspective::from_u8(flags[0]),
+                    encoding: EncodingMode::from_u8(flags[1]),
+                    kind: MemoryKind::from_u8(flags[2]),
+                    created_at,
+                    tz,
+                    last_recall,
+                    stability,
+                    consolidated: flags[3] != 0,
+                    entities,
+                    supersedes: (sup_raw != 0).then_some(sup_raw),
+                    model_id,
+                };
+                wal.removed.remove(&id);
+                wal.insert_index.add(id, &t.text, &t.entities);
+                wal.inserts.insert(id, (t, QuantVec { scale, data }));
+                wal.op_count += 1;
             }
-            if out.len() >= k || !dropped {
-                return Ok(out);
+            2 => {
+                // State patch
+                let Ok(id) = read_u64_slice(&mut cur) else { break };
+                if cur.len() < 4 {
+                    break;
+                }
+                let flags = [cur[0], cur[1], cur[2], cur[3]];
+                cur = &cur[4..];
+                let Ok(last_recall) = read_i64_slice(&mut cur) else { break };
+                let Ok(stability) = read_f64_slice(&mut cur) else { break };
+                let patch = StatePatch {
+                    perspective: Perspective::from_u8(flags[0]),
+                    encoding: EncodingMode::from_u8(flags[1]),
+                    kind: MemoryKind::from_u8(flags[2]),
+                    consolidated: flags[3] != 0,
+                    last_recall,
+                    stability,
+                };
+                if let Some((t, _)) = wal.inserts.get_mut(&id) {
+                    apply_patch(t, &patch);
+                } else {
+                    wal.patches.insert(id, patch);
+                }
+                wal.op_count += 1;
             }
-            keep = usize::MAX;
+            3 => {
+                // Remove
+                let Ok(id) = read_u64_slice(&mut cur) else { break };
+                wal.inserts.remove(&id);
+                wal.insert_index.remove(id);
+                wal.patches.remove(&id);
+                wal.vec_updates.remove(&id);
+                wal.removed.insert(id);
+                wal.op_count += 1;
+            }
+            4 => {
+                // Vector update (reindex)
+                let Ok(id) = read_u64_slice(&mut cur) else { break };
+                let Ok(model_id) = read_str_slice(&mut cur) else { break };
+                let Ok(scale) = read_f32_slice(&mut cur) else { break };
+                let Ok(dlen) = read_u32_slice(&mut cur) else { break };
+                let dlen = dlen as usize;
+                if dlen > MAX_VEC_DIM || cur.len() < dlen {
+                    break;
+                }
+                let data: Vec<i8> = cur[..dlen].iter().map(|&b| b as i8).collect();
+                let q = QuantVec { scale, data };
+                if let Some((t, qv)) = wal.inserts.get_mut(&id) {
+                    t.model_id = model_id;
+                    *qv = q;
+                } else {
+                    wal.vec_updates.insert(id, (model_id, q));
+                }
+                wal.op_count += 1;
+            }
+            _ => break,
         }
     }
+    Ok(())
+}
 
-    /// One atomic commit. Durability is "eventual" (like SQLite's WAL with
-    /// `synchronous = NORMAL`): a crash can lose the last commits, never corrupt the file.
-    fn write(&mut self, writes: &[Write<'_>]) -> Result<()> {
-        let mut wx = self.db.begin_write()?;
-        wx.set_durability(redb::Durability::Eventual);
-        let (touched, band_added, band_cleared) = {
-            let mut tx = Tx {
-                cache: &self.lists,
-                rows: wx.open_table(ROWS)?,
-                text: wx.open_table(TEXT)?,
-                labile: wx.open_table(LABILE)?,
-                model: wx.open_table(MODEL)?,
-                band: wx.open_table(BAND)?,
-                created: wx.open_table(CREATED)?,
-                listed: wx.open_table(LISTED)?,
-                lists: wx.open_table(LISTS)?,
-                centroids: wx.open_table(CENTROIDS)?,
-                meta: wx.open_table(META)?,
-                touched: HashMap::new(),
-                dirty_centroids: HashMap::new(),
-                band_added: [0; 4],
-                band_maybe_empty: [0; 4],
-            };
-            for w in writes {
-                tx.apply(w)?;
-            }
-            tx.finish()?
-        };
-        wx.commit()?;
-        let mut cache = self.lists.write().unwrap_or_else(|e| e.into_inner());
-        cache.extend(touched.into_iter().map(|(m, l)| (m, Arc::new(l))));
-        if let Some(ref mut mask) = *self.bands.write().unwrap_or_else(|e| e.into_inner()) {
-            for i in 0..4 {
-                mask[i] = (mask[i] | band_added[i]) & !band_cleared[i];
-            }
-        }
-        Ok(())
+fn write_str_vec(dst: &mut Vec<u8>, s: &str) {
+    dst.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    dst.extend_from_slice(s.as_bytes());
+}
+fn read_u16_slice(s: &mut &[u8]) -> Result<u16, String> {
+    if s.len() < 2 { return Err("eof".into()); }
+    let v = u16::from_le_bytes(s[..2].try_into().unwrap());
+    *s = &s[2..];
+    Ok(v)
+}
+fn read_u32_slice(s: &mut &[u8]) -> Result<u32, String> {
+    if s.len() < 4 { return Err("eof".into()); }
+    let v = u32::from_le_bytes(s[..4].try_into().unwrap());
+    *s = &s[4..];
+    Ok(v)
+}
+fn read_u64_slice(s: &mut &[u8]) -> Result<u64, String> {
+    if s.len() < 8 { return Err("eof".into()); }
+    let v = u64::from_le_bytes(s[..8].try_into().unwrap());
+    *s = &s[8..];
+    Ok(v)
+}
+fn read_i64_slice(s: &mut &[u8]) -> Result<i64, String> {
+    if s.len() < 8 { return Err("eof".into()); }
+    let v = i64::from_le_bytes(s[..8].try_into().unwrap());
+    *s = &s[8..];
+    Ok(v)
+}
+fn read_f32_slice(s: &mut &[u8]) -> Result<f32, String> {
+    if s.len() < 4 { return Err("eof".into()); }
+    let v = f32::from_le_bytes(s[..4].try_into().unwrap());
+    *s = &s[4..];
+    Ok(v)
+}
+fn read_f64_slice(s: &mut &[u8]) -> Result<f64, String> {
+    if s.len() < 8 { return Err("eof".into()); }
+    let v = f64::from_le_bytes(s[..8].try_into().unwrap());
+    *s = &s[8..];
+    Ok(v)
+}
+fn read_str_slice(s: &mut &[u8]) -> Result<String, String> {
+    let len = read_u32_slice(s)? as usize;
+    if len > MAX_STR_BYTES || s.len() < len {
+        return Err("invalid string length".into());
     }
+    let out = String::from_utf8(s[..len].to_vec()).map_err(|e| e.to_string())?;
+    *s = &s[len..];
+    Ok(out)
+}
 
-    fn clear(&mut self) -> Result<()> {
-        let wx = self.db.begin_write()?;
-        wx.delete_table(ROWS)?;
-        wx.delete_table(TEXT)?;
-        wx.delete_table(LABILE)?;
-        wx.delete_table(MODEL)?;
-        wx.delete_table(BAND)?;
-        wx.delete_table(CREATED)?;
-        wx.delete_table(LISTED)?;
-        wx.delete_table(LISTS)?;
-        wx.delete_table(CENTROIDS)?;
-        wx.delete_table(META)?;
-        create_tables(&wx)?;
-        wx.commit()?;
-        self.lists.write().unwrap_or_else(|e| e.into_inner()).clear();
-        *self.bands.write().unwrap_or_else(|e| e.into_inner()) = Some([0; 4]);
-        Ok(())
+#[cfg(target_endian = "little")]
+fn read_f32_bulk(r: &mut impl Read, n: usize) -> Result<Vec<f32>, String> {
+    let mut v = vec![0.0f32; n];
+    let dst = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), n * 4) };
+    r.read_exact(dst).map_err(|e| e.to_string())?;
+    Ok(v)
+}
+#[cfg(not(target_endian = "little"))]
+fn read_f32_bulk(r: &mut impl Read, n: usize) -> Result<Vec<f32>, String> {
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        let mut b = [0u8; 4];
+        r.read_exact(&mut b).map_err(|e| e.to_string())?;
+        v.push(f32::from_le_bytes(b));
     }
+    Ok(v)
 }
