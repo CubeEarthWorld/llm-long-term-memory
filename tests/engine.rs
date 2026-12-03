@@ -644,3 +644,85 @@ fn gists_saturate_last_recall_without_underflow() {
     assert_eq!(reports[0].action, engram::DreamAction::Replace);
     assert!(reports[0].after[0].last_recall <= clock.get() as i64);
 }
+
+#[test]
+fn single_cue_recall_breaks_ties_in_id_order() {
+    let (mut s, _) = build(Config { inject_n: 1, ..cfg() });
+    let mut next = 0;
+    s.set_ids(Box::new(move |_, _| {
+        next += 1;
+        if next == 1 { "id_b".into() } else { "id_a".into() }
+    }));
+    insert(&mut s, "alpha beta", 1.0, "");
+    insert(&mut s, "beta alpha", 1.0, "");
+    let r = s.peek("alpha beta").unwrap();
+    assert_eq!(r.recalled.len(), 1);
+    assert_eq!(r.recalled[0].trace.id, "id_a");
+}
+
+#[test]
+fn gists_preserve_stability_without_ieee754_cancellation() {
+    let (mut s, clock) = build(Config { max_stability: 1e16, ..cfg() });
+    let t = Trace {
+        id: "seed1".into(),
+        text: "user prefers oolong tea".into(),
+        created_at: 1_700_000_000,
+        tz: "UTC;+00:00".into(),
+        last_recall: 1_700_000_000,
+        stability: 1e16,
+        consolidated: false,
+        cue: "user prefers oolong tea".into(),
+        model_id: "fake/token-overlap".into(),
+        vector: FakeEmbedder::new().embed("user prefers oolong tea"),
+    };
+    let older = Trace {
+        id: "old1".into(),
+        text: "user prefers oolong tea daily".into(),
+        created_at: 1_699_999_000,
+        last_recall: 1_699_999_000,
+        stability: 100.0,
+        consolidated: true,
+        vector: FakeEmbedder::new().embed("user prefers oolong tea daily"),
+        ..t.clone()
+    };
+    s.apply(&[Write::Insert(&older), Write::Insert(&t)]).unwrap();
+    clock.set(1_700_000_000.0 + 1e15);
+    let reports = s.dream(&mut |_: &engram::DreamRequest| {
+        Ok(engram::DreamDecision { memories: vec!["user prefers oolong tea".into()], absorbed_ids: vec![] })
+    }, Some(1)).unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].action, engram::DreamAction::Replace);
+    assert_eq!(reports[0].after[0].stability, 1e16);
+}
+
+#[test]
+fn guarded_filters_mismatched_band_labile_and_stale_rows() {
+    struct LeakyStorage(SharedStore, Trace, Trace);
+    impl Storage for LeakyStorage {
+        fn find(&self, view: View<'_>, limit: usize) -> engram::Result<Vec<Trace>> {
+            let mut rows = self.0.find(view, limit)?;
+            match view {
+                View::Band { .. } => rows.push(self.1.clone()),   // young row leaked into old band query
+                View::Labile { .. } | View::Stale { .. } => rows.push(self.2.clone()), // consolidated & current-model row leaked
+                _ => {}
+            }
+            Ok(rows)
+        }
+        fn count(&self, view: View<'_>) -> engram::Result<usize> { self.0.count(view) }
+        fn near(&self, q: &[f32], m: &str, c: f64, k: usize, s: Option<i64>) -> engram::Result<Vec<engram::Hit>> { self.0.near(q, m, c, k, s) }
+        fn write(&mut self, writes: &[Write<'_>]) -> engram::Result<()> { self.0.write(writes) }
+        fn clear(&mut self) -> engram::Result<()> { self.0.clear() }
+    }
+    let db = SharedStore::default();
+    let young = Trace {
+        id: "young".into(), text: "fresh fact".into(), created_at: 1_700_000_000, tz: "UTC;+00:00".into(),
+        last_recall: 1_700_000_000, stability: 1.0, consolidated: true, cue: String::new(),
+        model_id: "fake/token-overlap".into(), vector: FakeEmbedder::new().embed("fresh fact"),
+    };
+    let settled = Trace { id: "settled".into(), text: "settled fact".into(), ..young.clone() };
+    let (mut s, clock) = build_with(cfg(), Box::new(FakeEmbedder::new()), Box::new(LeakyStorage(db, young, settled)));
+    clock.set(1_700_000_000.0);
+    // Leaked consolidated row must not appear as labile cluster or stale reindex target.
+    assert!(s.clusters(None).unwrap().is_empty());
+    assert_eq!(s.reindex(10).unwrap(), 0);
+}

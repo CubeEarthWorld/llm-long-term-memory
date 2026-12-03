@@ -303,3 +303,133 @@ fn a_repeated_migration_drops_text_entries_of_deleted_rows() {
     let st = Store::open(&path).unwrap();
     assert_eq!(ids(st.find(View::Text("same"), 1).unwrap()), vec![b.id.clone()]);
 }
+
+#[test]
+fn binary_and_legacy_json_rows_coexist_and_corrupt_binary_is_unusable() {
+    let path = temp_dir("bin-json-coexist").join("m.redb");
+    let bin = trace(1, 8);
+    let legacy = trace(2, 8);
+    Store::open(&path).unwrap().write(&[Write::Insert(&bin)]).unwrap();
+    {
+        let db = redb::Database::open(&path).unwrap();
+        let wx = db.begin_write().unwrap();
+        {
+            let mut rows = wx.open_table(redb::TableDefinition::<&str, &[u8]>::new("rows")).unwrap();
+            let json_row = serde_json::to_vec(&(
+                &legacy.text,
+                legacy.created_at,
+                &legacy.tz,
+                legacy.last_recall,
+                legacy.stability,
+                legacy.consolidated,
+                &legacy.cue,
+                &legacy.model_id,
+            ))
+            .unwrap();
+            rows.insert(legacy.id.as_str(), json_row.as_slice()).unwrap();
+            // Corrupt binary rows: truncated header, bad consolidated byte, NaN stability, trailing byte.
+            rows.insert("bad-trunc", [0x01u8, 0, 0].as_slice()).unwrap();
+            let mut bad_bool = vec![0x01u8];
+            bad_bool.extend_from_slice(&0i64.to_le_bytes());
+            bad_bool.extend_from_slice(&0i64.to_le_bytes());
+            bad_bool.extend_from_slice(&1.0f64.to_le_bytes());
+            bad_bool.push(2);
+            bad_bool.extend_from_slice(&[0u8; 16]);
+            rows.insert("bad-bool", bad_bool.as_slice()).unwrap();
+            let mut bad_nan = vec![0x01u8];
+            bad_nan.extend_from_slice(&0i64.to_le_bytes());
+            bad_nan.extend_from_slice(&0i64.to_le_bytes());
+            bad_nan.extend_from_slice(&f64::NAN.to_le_bytes());
+            bad_nan.push(0);
+            bad_nan.extend_from_slice(&[0u8; 16]);
+            rows.insert("bad-nan", bad_nan.as_slice()).unwrap();
+            let mut bad_trail = vec![0x01u8];
+            bad_trail.extend_from_slice(&0i64.to_le_bytes());
+            bad_trail.extend_from_slice(&0i64.to_le_bytes());
+            bad_trail.extend_from_slice(&1.0f64.to_le_bytes());
+            bad_trail.push(1);
+            bad_trail.extend_from_slice(&[0u8; 16]);
+            bad_trail.push(0xFF);
+            rows.insert("bad-trail", bad_trail.as_slice()).unwrap();
+        }
+        wx.commit().unwrap();
+    }
+    let mut st = Store::open(&path).unwrap();
+    assert_eq!(st.find(View::Id(&bin.id), 1).unwrap()[0], bin);
+    let mut legacy_no_vec = legacy.clone();
+    legacy_no_vec.vector.clear();
+    assert_eq!(st.find(View::Id(&legacy.id), 1).unwrap()[0], legacy_no_vec);
+    for id in ["bad-trunc", "bad-bool", "bad-nan", "bad-trail"] {
+        assert!(st.find(View::Id(id), 1).unwrap()[0].text.is_empty(), "{id} should be unreadable");
+        st.write(&[Write::Remove(id)]).unwrap();
+        assert!(st.find(View::Id(id), 1).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn band_mask_tracks_insert_move_remove_clear_and_rollback() {
+    let mut st = Store::in_memory().unwrap();
+    let t = Trace { stability: 16.0, ..trace(1, 8) }; // band 8
+    let b1 = t.band();
+    let b2 = Trace { stability: 1024.0, ..t.clone() }.band();
+    let b3 = Trace { stability: 65536.0, ..t.clone() }.band();
+    assert_eq!(st.count(View::Band { band: b1, created_by: i64::MAX }).unwrap(), 0);
+    st.write(&[Write::Insert(&t)]).unwrap();
+    assert_eq!(st.count(View::Band { band: b1, created_by: i64::MAX }).unwrap(), 1);
+    // Move band b1 -> b2 via State
+    st.write(&[Write::State { id: &t.id, last_recall: t.last_recall, stability: 1024.0, consolidated: true }]).unwrap();
+    assert!(st.find(View::Band { band: b1, created_by: i64::MAX }, 5).unwrap().is_empty());
+    assert_eq!(ids(st.find(View::Band { band: b2, created_by: i64::MAX }, 5).unwrap()), vec![t.id.clone()]);
+    // Failed write into b3 must not poison band mask
+    let bad = Trace { id: "bad".into(), stability: 65536.0, vector: vec![f32::NAN; 8], ..t.clone() };
+    assert!(st.write(&[Write::Insert(&bad)]).is_err());
+    assert_eq!(st.count(View::Band { band: b3, created_by: i64::MAX }).unwrap(), 0);
+    // Remove last trace in b2, then re-insert, then clear
+    st.write(&[Write::Remove(&t.id)]).unwrap();
+    assert_eq!(st.count(View::Band { band: b2, created_by: i64::MAX }).unwrap(), 0);
+    st.write(&[Write::Insert(&t)]).unwrap();
+    assert_eq!(st.count(View::Band { band: b1, created_by: i64::MAX }).unwrap(), 1);
+    st.clear().unwrap();
+    assert_eq!(st.count(View::Band { band: b1, created_by: i64::MAX }).unwrap(), 0);
+}
+
+#[test]
+fn near_zero_k_and_deferred_centroids_survive_reopen() {
+    let path = temp_dir("deferred-centroids").join("m.redb");
+    let rows: Vec<Trace> = (0..600).map(|i| Trace { model_id: "m".into(), ..trace(i, 8) }).collect();
+    {
+        let mut st = Store::open(&path).unwrap();
+        let mut writes: Vec<Write<'_>> = rows.iter().map(Write::Insert).collect();
+        writes.extend(rows[..100].iter().map(|t| Write::Remove(&t.id)));
+        st.write(&writes).unwrap();
+        assert!(st.near(&rows[200].vector, "m", 0.0, 0, None).unwrap().is_empty());
+    }
+    let st = Store::open(&path).unwrap();
+    assert_eq!(st.count(View::All).unwrap(), 500);
+    let hits = st.near(&rows[200].vector, "m", 0.99, 5, None).unwrap();
+    assert!(hits.iter().any(|h| h.trace.id == rows[200].id));
+    assert!(!hits.iter().any(|h| h.trace.id == rows[0].id));
+}
+
+#[test]
+fn split_rejects_non_finite_list_entry() {
+    let path = temp_dir("split-nan").join("m.redb");
+    let rows: Vec<Trace> = (0..512).map(|i| Trace { model_id: "m".into(), ..trace(i, 4) }).collect();
+    Store::open(&path).unwrap().write(&rows.iter().map(Write::Insert).collect::<Vec<_>>()).unwrap();
+    {
+        let db = redb::Database::open(&path).unwrap();
+        let wx = db.begin_write().unwrap();
+        {
+            let mut lists = wx.open_table(redb::TableDefinition::<(&str, u32, &str), &[u8]>::new("lists")).unwrap();
+            let mut raw = 0u64.to_le_bytes().to_vec();
+            for x in [f32::NAN, 0.0, 0.0, 0.0] {
+                raw.extend_from_slice(&x.to_le_bytes());
+            }
+            lists.insert(("m", 1u32, rows[0].id.as_str()), raw.as_slice()).unwrap();
+        }
+        wx.commit().unwrap();
+    }
+    let mut st = Store::open(&path).unwrap();
+    let trigger = Trace { model_id: "m".into(), ..trace(512, 4) };
+    assert!(st.write(&[Write::Insert(&trigger)]).is_err());
+}

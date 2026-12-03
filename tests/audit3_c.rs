@@ -244,12 +244,14 @@ fn all_ids(m: &Engram) -> Vec<String> {
 
 // ------------------------------------------------------------- hostile Embedder
 
+type EmbedFn = Box<dyn FnMut(&[&str]) -> Result<Vec<Vec<f32>>> + Send>;
+
 /// An embedder whose every answer is a closure.
 struct Flex {
     model: Box<dyn Fn() -> &'static str + Send>,
     dim: Box<dyn Fn() -> usize + Send>,
-    docs: Box<dyn FnMut(&[&str]) -> Result<Vec<Vec<f32>>> + Send>,
-    queries: Box<dyn FnMut(&[&str]) -> Result<Vec<Vec<f32>>> + Send>,
+    docs: EmbedFn,
+    queries: EmbedFn,
 }
 
 impl Embedder for Flex {

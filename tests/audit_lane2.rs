@@ -437,10 +437,8 @@ fn l2_5_band_key_survives_json_round_trip() {
     let mut bad = Vec::new();
     for k in 0..=520u32 {
         let edge = 2f64.powf(k as f64 / 2.0);
-        let mut bits = edge.to_bits() - 6;
-        for _ in 0..13 {
+        for bits in (edge.to_bits() - 6..).take(13) {
             let x = f64::from_bits(bits);
-            bits += 1;
             let t = Trace {
                 id: "edge".into(),
                 text: "e".into(),

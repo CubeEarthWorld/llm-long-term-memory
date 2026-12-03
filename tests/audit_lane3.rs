@@ -4,7 +4,7 @@
 
 mod support;
 
-use engram::{DreamAction, DreamDecision, DreamRequest, Engram, Result, Storage, Store, Trace, View, Write};
+use engram::{DreamAction, DreamDecision, DreamRequest, Engram, Result, Storage, Store, Trace, Write};
 use support::{build, build_with, cfg, insert, mem, merge_to_gist, rows, CountingEmbedder, FakeEmbedder, SharedStore, DAY};
 
 fn config_budget(b: usize) -> engram::Config {
@@ -438,7 +438,3 @@ fn undo_in_reverse_order_is_exact() {
     assert_eq!(rows(&s), before);
 }
 
-
-
-#[allow(dead_code)]
-fn _unused(_: &dyn Storage, _: View<'_>) {}

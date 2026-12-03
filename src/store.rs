@@ -841,7 +841,7 @@ impl Storage for Store {
         Ok(n)
     }
 
-    /// Reads the lists with the nearest centroids until [`PROBE_VECTORS`] vectors have been
+    /// Reads the lists with the nearest centroids until `PROBE_VECTORS` (8192) vectors have been
     /// read, so the cost is bounded (plus one dot product per centroid), not the store size.
     fn near(&self, q: &[f32], model_id: &str, min_cos: f64, k: usize, stated_by: Option<i64>) -> Result<Vec<Hit>> {
         if k == 0 {

@@ -270,7 +270,7 @@ impl Engram {
     // ------------------------------------------------- the forgetting curve (§3)
 
     /// `R = 2^(−max(0, now − last_recall) / stability)`.
-    /// Stability is read as the engine reads every row ([`Self::clamp_stability`]), so a
+    /// Stability is read as the engine reads every row (`clamp_stability`), so a
     /// row straight from the store (zero, negative, NaN) cannot leave `[0, 1]`.
     pub fn retrievability(&self, t: &Trace, now: f64) -> f64 {
         (-(now - t.last_recall as f64).max(0.0) / self.clamp_stability(t.stability)).exp2()

@@ -381,7 +381,6 @@ fn gen_cfg(r: &mut Rng) -> Config {
         max_stability: smax,
         spacing_gain: r.pick(&[1.0, 3.0, 10.0]),
         relative_score: r.pick(&[0.6, 0.3, 0.0, 1.0]),
-        ..Config::default()
     };
     c.validate().expect("generated config");
     c
@@ -592,11 +591,12 @@ struct Fail {
 type Res = std::result::Result<(), Fail>;
 
 macro_rules! ck {
-    ($s:expr, $c:expr, $k:expr, $($a:tt)+) => {
-        if !$c {
+    ($s:expr, $c:expr, $k:expr, $($a:tt)+) => {{
+        let ok: bool = $c;
+        if !ok {
             $s.flag($k, format!($($a)+))?;
         }
-    };
+    }};
 }
 
 struct Run {
@@ -1836,13 +1836,6 @@ fn fuzz_d() {
     sweep(3);
 }
 
-/// Replay a shrunk failure: `(seed, kept op indices)` as printed by a sweep.
-#[allow(dead_code)]
-fn replay(seed: u64, keep: &[usize]) -> Option<Fail> {
-    let scn = gen_scenario(seed, 900);
-    run(&scn, keep).fail
-}
-
 /// `AUDIT2_REPLAY="seed:i,j,k"` (or `seed:all`) prints the failure of one replay.
 #[test]
 fn replay_from_env() {
@@ -2199,7 +2192,6 @@ fn find_minimal_known() {
 }
 
 /// Replays a shrunk failure in strict mode (known kinds are fatal) and demands it passes.
-#[allow(dead_code)]
 fn strict_replay_must_pass(seed: u64, keep: &[usize], kind: &str) {
     let scn = gen_scenario(seed, 900);
     let out = run_mode(&scn, keep, true);

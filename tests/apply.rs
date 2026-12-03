@@ -105,7 +105,7 @@ fn rewriting_a_row_with_the_same_vector_only_moves_its_state() {
     // Same text, time and vector; new state, cue and timezone.
     let moved = Trace { last_recall: 500, stability: 2f64.powi(20), consolidated: false, cue: "when".into(), tz: "Asia/Tokyo;+09:00".into(), ..a.clone() };
     st.write(&[Write::Insert(&moved)]).unwrap();
-    assert_eq!(st.find(View::Id("a"), 1).unwrap(), [moved.clone()]);
+    assert_eq!(st.find(View::Id("a"), 1).unwrap(), std::slice::from_ref(&moved));
     assert_eq!(st.count(View::All).unwrap(), 2);
     assert!(st.find(View::Band { band: a.band(), created_by: 10 }, 9).unwrap().iter().all(|r| r.id != "a"));
     assert_eq!(st.find(View::Band { band: moved.band(), created_by: 10 }, 9).unwrap()[0].id, "a");

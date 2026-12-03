@@ -12,7 +12,7 @@ mod support;
 use engram::{
     Config, DreamDecision, DreamRequest, Embedder, Engram, Hit, ManualClock, Remembered, Result, Storage, Store, Trace, View, Write,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -153,7 +153,6 @@ impl Probe {
                         format!("[{id} rank {rk:.3} S {:.3e} band {} (band holds {bn}) dt {:.3e} age {:.3e}]", r.2, band(r.2), now - r.1 as f64, now - r.0 as f64)
                     });
                     let weakest = weakest.map(|(a, b, c)| (a, b.as_str(), c));
-                    let victim = victim.map(|(a, b, c)| (a, b, c));
                     *self.worst_desc.lock().unwrap() = format!("victim {} vs weakest {} (excess {excess}, young {young})", fmt(victim), fmt(weakest));
                 }
                 if gap < 0.0 {
@@ -1445,6 +1444,3 @@ fn seed_paging_cost_is_bounded_by_the_queue_not_repeated_per_dream_at_10k_junk()
     println!("dream behind 10k unusable labile rows: {:.1} ms, {:.0} rows read, {:.0} finds", r.ms_mean, r.rows, r.finds);
     assert!(r.ms_max < 1000.0 && r.rows < 12_000.0, "{:.1} ms, {} rows", r.ms_max, r.rows);
 }
-
-#[allow(dead_code)]
-fn unused(_: HashMap<u8, u8>) {}
