@@ -128,10 +128,10 @@ fn rss_mb() -> (f64, f64) {
 /// Writes facts `0..n` straight into the store, as `remember` would have left them.
 fn bulk_fill(store: &mut dyn Storage, n: u64, dim: usize) -> Result<()> {
     let mut ids = engram::ulid_ids();
-    for chunk in (0..n).collect::<Vec<_>>().chunks(10_000) {
-        let traces: Vec<Trace> = chunk
-            .iter()
-            .map(|&i| {
+    for start in (0..n).step_by(10_000) {
+        let end = (start + 10_000).min(n);
+        let traces: Vec<Trace> = (start..end)
+            .map(|i| {
                 let t = T0 + i as f64 * STEP;
                 Trace {
                     id: ids((t * 1000.0) as i64, ""),

@@ -13,7 +13,10 @@ pub struct Guarded(pub Box<dyn Storage>);
 
 /// `rows` without a second occurrence of any id.
 fn distinct<T>(rows: Vec<T>, id: impl Fn(&T) -> &str) -> Vec<T> {
-    let mut seen: HashSet<String> = HashSet::new();
+    if rows.len() <= 1 {
+        return rows;
+    }
+    let mut seen: HashSet<String> = HashSet::with_capacity(rows.len());
     rows.into_iter().filter(|r| seen.insert(id(r).to_owned())).collect()
 }
 
@@ -23,7 +26,12 @@ impl Storage for Guarded {
         let rows: Vec<Trace> = match view {
             View::Id(id) => rows.into_iter().filter(|t| t.id == id).collect(),
             View::Text(text) => rows.into_iter().filter(|t| t.text == text).collect(),
-            View::After(after) | View::Labile { after, .. } => rows.into_iter().filter(|t| t.id.as_str() > after).collect(),
+            View::After(after) => rows.into_iter().filter(|t| t.id.as_str() > after).collect(),
+            View::Labile { model_id, after } => {
+                rows.into_iter().filter(|t| t.id.as_str() > after && !t.consolidated && t.model_id == model_id).collect()
+            }
+            View::Stale { model_id } => rows.into_iter().filter(|t| t.model_id != model_id).collect(),
+            View::Band { created_by, .. } => rows.into_iter().filter(|t| t.text.is_empty() || t.created_at <= created_by).collect(),
             _ => rows,
         };
         Ok(distinct(rows, |t| &t.id).into_iter().take(limit).collect())

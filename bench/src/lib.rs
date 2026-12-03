@@ -49,15 +49,14 @@ pub fn cpu_budget() -> usize {
     std::thread::available_parallelism().map_or(1, |n| (n.get() * 8 / 10).max(1))
 }
 
-/// `v` scaled to unit length (zero stays zero).
-pub fn normalized(v: &[f32]) -> Vec<f32> {
-    let n = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>().sqrt();
-    if n == 0.0 { v.to_vec() } else { v.iter().map(|&x| (f64::from(x) / n) as f32).collect() }
-}
+pub use engram::{vector_dot as dot, vector_normalized as normalized};
 
-/// Dot product, summed in f64.
-pub fn dot(a: &[f32], b: &[f32]) -> f64 {
-    engram::vector_dot(a, b)
+/// FNV-1a 64-bit offset basis (stable across Rust releases and platforms).
+pub const FNV1A_OFFSET: u64 = 0xCBF2_9CE4_8422_2325;
+
+/// Updates an FNV-1a 64-bit hash with `bytes`.
+pub fn fnv1a_update(h: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(h, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01B3))
 }
 
 /// `x` rounded to `digits` decimals (display only). The binary value is rounded

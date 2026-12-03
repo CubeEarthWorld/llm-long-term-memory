@@ -45,8 +45,8 @@ fn distribution(e: &mut dyn Embedder, corpus: &Corpus) -> Result<Value> {
 fn calibrate(dist: &Value) -> Config {
     let p = |i: usize| dist["unrelated_p50_p90_p99"][i].as_f64().unwrap_or(0.0);
     let round2 = |x: f64| crate::round_to(x, 2);
-    let floor = round2(p(1));
-    let theta = round2(p(2)).max(floor + 0.01);
+    let floor = round2(p(1)).clamp(0.0, 0.98);
+    let theta = round2(p(2)).clamp(round2(floor + 0.01), 0.99);
     Config { cosine_floor: floor, theta_related: theta, gist_min_cosine: round2(floor + (theta - floor) * 2.0 / 3.0), ..Config::default() }
 }
 

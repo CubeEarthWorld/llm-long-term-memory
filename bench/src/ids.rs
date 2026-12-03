@@ -18,8 +18,10 @@ pub fn reproducible(seed: u64) -> IdGen {
         };
         last = Some((millis, text.to_owned(), salt));
         // FNV-1a: a fixed hash, so the ids do not change with the toolchain.
-        let bytes = [&seed.to_le_bytes()[..], &millis.to_le_bytes(), &salt.to_le_bytes(), text.as_bytes()].concat();
-        let h = bytes.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01B3));
+        let mut h = crate::fnv1a_update(crate::FNV1A_OFFSET, &seed.to_le_bytes());
+        h = crate::fnv1a_update(h, &millis.to_le_bytes());
+        h = crate::fnv1a_update(h, &salt.to_le_bytes());
+        h = crate::fnv1a_update(h, text.as_bytes());
         let random: u128 = StdRng::seed_from_u64(h).random();
         ulid::Ulid::from_parts(millis.max(0) as u64, random).to_string()
     })

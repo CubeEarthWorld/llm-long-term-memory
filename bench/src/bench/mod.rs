@@ -205,24 +205,28 @@ impl CachedEmbedder {
             return Err(format!("{} is not an embedding cache", path.display()).into());
         }
         let u32_at = |at: &mut usize| -> Result<usize> {
-            let b = bytes.get(*at..*at + 4).ok_or("truncated cache")?;
-            *at += 4;
+            let end = at.checked_add(4).ok_or("truncated cache")?;
+            let b = bytes.get(*at..end).ok_or("truncated cache")?;
+            *at = end;
             Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
         };
         let text = |at: &mut usize| -> Result<String> {
             let n = u32_at(at)?;
-            let b = bytes.get(*at..*at + n).ok_or("truncated cache")?;
-            *at += n;
+            let end = at.checked_add(n).ok_or("truncated cache")?;
+            let b = bytes.get(*at..end).ok_or("truncated cache")?;
+            *at = end;
             Ok(String::from_utf8_lossy(b).into_owned())
         };
         let model_id = text(&mut at)?;
         let (dimension, n_docs, n_queries) = (u32_at(&mut at)?, u32_at(&mut at)?, u32_at(&mut at)?);
+        let vec_bytes = dimension.checked_mul(4).ok_or("truncated cache")?;
         let table = |n: usize, at: &mut usize| -> Result<HashMap<String, Vec<f32>>> {
             (0..n)
                 .map(|_| {
                     let k = text(at)?;
-                    let b = bytes.get(*at..*at + 4 * dimension).ok_or("truncated cache")?;
-                    *at += 4 * dimension;
+                    let end = at.checked_add(vec_bytes).ok_or("truncated cache")?;
+                    let b = bytes.get(*at..end).ok_or("truncated cache")?;
+                    *at = end;
                     Ok((k, b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()))
                 })
                 .collect()

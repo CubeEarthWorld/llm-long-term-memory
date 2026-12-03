@@ -698,10 +698,12 @@ impl Engram {
             return Ok(Recall::default()); // an embedder whose dimension moved mid-call: nothing to compare
         }
         let pool = self.pool(&qs, now)?;
+        let order = self.mmr(&pool);
+        let mut pool: Vec<Option<Scored>> = pool.into_iter().map(Some).collect();
         let mut out = Recall::default();
         let mut used = 0;
-        for j in self.mmr(&pool) {
-            let (t, score, cosine, retrievability) = &pool[j];
+        for j in order {
+            let (t, score, cosine, retrievability) = pool[j].take().expect("mmr indices are distinct");
             let line = format!("[{} {}] {}　《id:{}》\n", t.created_at, t.tz, t.text, t.id);
             let cost = line.chars().count();
             if !out.pack_text.is_empty() && used + cost > self.cfg.budget_chars {
@@ -709,7 +711,7 @@ impl Engram {
             }
             out.pack_text.push_str(&line);
             used += cost;
-            out.recalled.push(Recalled { trace: t.clone(), score: *score, cosine: *cosine, retrievability: *retrievability });
+            out.recalled.push(Recalled { trace: t, score, cosine, retrievability });
         }
         Ok(out)
     }
@@ -741,7 +743,7 @@ impl Engram {
     fn scored(&self, qs: &[Vec<f32>], now: f64, min_cos: f64, k: usize) -> Result<(Vec<Scored>, f64)> {
         if qs.len() == 1 {
             let (hits, kth) = self.near(&qs[0], min_cos, k, None)?;
-            let scored = hits
+            let mut scored: Vec<Scored> = hits
                 .into_iter()
                 .map(|h| {
                     let rv = self.retrievability(&h.trace, now);
@@ -749,6 +751,7 @@ impl Engram {
                     (h.trace, score, h.cos, rv)
                 })
                 .collect();
+            scored.sort_unstable_by(|a, b| a.0.id.cmp(&b.0.id));
             return Ok((scored, kth.unwrap_or(f64::NEG_INFINITY)));
         }
         let mut seen: BTreeMap<String, Trace> = BTreeMap::new(); // id order = insertion order
@@ -1022,6 +1025,9 @@ impl Engram {
 
     /// Preview one seed with a query from `cluster_queries`, preserving the FIFO cursor.
     pub fn cluster_seed(&self, seed_id: &str, query: &[f32]) -> Result<Vec<Trace>> {
+        if !self.sound(query) {
+            return Ok(Vec::new());
+        }
         let seed = match self.memory(seed_id)?.filter(|s| !s.consolidated && s.model_id == self.embedder.model_id()) {
             Some(s) if !s.vector.is_empty() => s,
             _ => return Ok(Vec::new()),
@@ -1080,13 +1086,13 @@ impl Engram {
         let request = DreamRequest { current_time: self.local_at(now), members: cluster.iter().map(|t| self.member(t, now)).collect() };
         let report = |action, absorbed, after, error| DreamReport { action, before: request.members.clone(), absorbed, after, error };
         // The embedder call inside gists() is as fallible as the LLM: both leave the seed labile.
-        let verdict = adjudicator.adjudicate(&request).and_then(|d| self.verdict(d, &cluster, now));
+        let verdict = adjudicator.adjudicate(&request).and_then(|d| self.verdict(d, cluster, now));
         let (absorbed, gists) = match verdict {
             Ok(v) => v,
             Err(e) => return Adjudicated { report: report(DreamAction::Error, Vec::new(), Vec::new(), Some(e.to_string())), stored_error: false },
         };
         let written = if gists.is_empty() {
-            let s = &cluster[0];
+            let s = &absorbed[0];
             self.commit(&[Write::State { id: &s.id, last_recall: s.last_recall, stability: s.stability, consolidated: true }])
         } else {
             let mut writes: Vec<Write<'_>> = absorbed.iter().map(|t| Write::Remove(&t.id)).collect();
@@ -1104,7 +1110,7 @@ impl Engram {
     /// The absorbed traces (the seed and the candidates the verdict names) and their
     /// gists — no gists means keep. A replace whose every text cleans to nothing is an
     /// error, not a keep: silence never settles a seed.
-    fn verdict(&mut self, d: DreamDecision, cluster: &[Trace], now: f64) -> Result<(Vec<Trace>, Vec<Trace>)> {
+    fn verdict(&mut self, d: DreamDecision, cluster: Vec<Trace>, now: f64) -> Result<(Vec<Trace>, Vec<Trace>)> {
         let mut texts: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         for t in &d.memories {
@@ -1117,8 +1123,7 @@ impl Engram {
             return Err("the verdict's memories are empty after cleaning".into());
         }
         let picked: HashSet<&str> = d.absorbed_ids.iter().map(String::as_str).collect();
-        let absorbed: Vec<Trace> =
-            cluster.iter().enumerate().filter(|(i, t)| *i == 0 || picked.contains(t.id.as_str())).map(|(_, t)| t.clone()).collect();
+        let absorbed: Vec<Trace> = cluster.into_iter().enumerate().filter(|(i, t)| *i == 0 || picked.contains(t.id.as_str())).map(|(_, t)| t).collect();
         let gists = if texts.len() > absorbed.len() { Vec::new() } else { self.gists(&texts, &absorbed, now)? };
         Ok((absorbed, gists))
     }
@@ -1145,12 +1150,13 @@ impl Engram {
                 return Ok(Vec::new());
             }
         }
-        let strongest = absorbed.iter().reduce(|a, b| if a.stability >= b.stability { a } else { b }).expect("seed");
-        let sum_sr: f64 = absorbed.iter().map(|t| self.strength(t, now)).sum();
-        let stability = self.clamp_stability(strongest.stability + sum_sr - self.strength(strongest, now));
+        let (strongest_idx, strongest) = absorbed.iter().enumerate().reduce(|a, b| if a.1.stability >= b.1.stability { a } else { b }).expect("seed");
+        let others_sr: f64 = absorbed.iter().enumerate().filter(|&(i, _)| i != strongest_idx).map(|(_, t)| self.strength(t, now)).sum();
+        let sum_sr = others_sr + self.strength(strongest, now);
+        let stability = self.clamp_stability(strongest.stability + others_sr);
         let r = (sum_sr / stability).min(1.0);
         let elapsed = if r > 0.0 { (-r.log2()).min(64.0) } else { 64.0 }; // half-lives already elapsed
-        let last_recall = now as i64 - (stability * elapsed).round() as i64;
+        let last_recall = (now as i64).saturating_sub((stability * elapsed).round() as i64);
         let newest = absorbed.iter().reduce(|a, b| if b.created_at > a.created_at { b } else { a }).expect("seed");
         let model_id = self.embedder.model_id().to_owned();
         let mut ids: Vec<String> = Vec::with_capacity(texts.len());

@@ -122,8 +122,8 @@ pub fn main(args: &[String]) -> Result<()> {
     let mut cfg = AppConfig::default();
     if f.has("theta") {
         let theta: f64 = f.num("theta", 0.0)?;
-        if !(theta > 0.0 && theta <= 1.0) {
-            return Err(format!("--theta must be in (0, 1], got {theta}").into());
+        if !(theta > 0.0 && theta < 1.0) {
+            return Err(format!("--theta must be in (0, 1), got {theta}").into());
         }
         cfg.memory.theta_related = theta;
     }

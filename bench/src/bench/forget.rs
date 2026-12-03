@@ -78,7 +78,7 @@ impl Run<'_> {
             }
             "none" => {}
             arm => {
-                loop {
+                while self.m.stats()?.records > self.spec.capacity {
                     let rows = crate::all_traces(&self.m)?;
                     if rows.len() <= self.spec.capacity {
                         break;
@@ -91,6 +91,9 @@ impl Run<'_> {
                     };
                     let id = rows[i].id.clone();
                     victims.push(self.m.forget(&id)?.ok_or("listed trace vanished")?.text);
+                    if rows.len() == self.spec.capacity + 1 {
+                        break;
+                    }
                 }
             }
         }

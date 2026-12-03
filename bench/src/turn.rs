@@ -185,7 +185,7 @@ pub fn run_turn(m: &mut Engram, llm: &mut dyn Llm, timer: &EmbedTimer, glob: &Se
             let e0 = timer.peek_ms();
             let t0 = std::time::Instant::now();
             let ev = f(m);
-            write_ms += t0.elapsed().as_secs_f64() * 1000.0 - (timer.peek_ms() - e0);
+            write_ms += (t0.elapsed().as_secs_f64() * 1000.0 - (timer.peek_ms() - e0)).max(0.0);
             events.push(ev.clone());
             ev
         };

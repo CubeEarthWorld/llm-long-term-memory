@@ -6,7 +6,6 @@ use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::model::params::LlamaModelParams;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Read;
 use std::num::NonZeroU32;
 use std::path::Path;
@@ -23,18 +22,20 @@ type Job = (Vec<String>, Sender<std::result::Result<Vec<Vec<f32>>, String>>);
 /// The file's contents and both retrieval prompts define the embedding space.
 fn model_id(path: &Path, query_prefix: &str, document_prefix: &str) -> Result<String> {
     let mut file = std::fs::File::open(path).map_err(|e| format!("embedding model {}: {e}", path.display()))?;
-    let mut hash = DefaultHasher::new();
-    (query_prefix, document_prefix).hash(&mut hash);
+    let mut h = crate::fnv1a_update(crate::FNV1A_OFFSET, query_prefix.as_bytes());
+    h = crate::fnv1a_update(h, &[0xFF]);
+    h = crate::fnv1a_update(h, document_prefix.as_bytes());
+    h = crate::fnv1a_update(h, &[0xFF]);
     let mut buf = [0; 64 * 1024];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        hash.write(&buf[..n]);
+        h = crate::fnv1a_update(h, &buf[..n]);
     }
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    Ok(format!("{name}:{:016x}", hash.finish()))
+    Ok(format!("{name}:{h:016x}"))
 }
 
 fn backend() -> std::result::Result<&'static LlamaBackend, String> {

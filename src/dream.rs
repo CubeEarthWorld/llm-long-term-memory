@@ -122,8 +122,7 @@ impl DreamDecision {
     pub fn parse(raw: &str) -> Option<Self> {
         let obj = relaxed_json(raw)?;
         let obj = obj.as_object()?;
-        let action = obj.get("action").map_or(String::new(), |a| a.as_str().map_or_else(|| a.to_string(), str::to_owned));
-        if action.trim().eq_ignore_ascii_case("keep") {
+        if obj.get("action").and_then(Value::as_str).is_some_and(|a| a.trim().eq_ignore_ascii_case("keep")) {
             return Some(Self::keep());
         }
         let memories = json_texts(obj.get("memories").filter(|m| m.is_array())?, MEMORIES_MAX);

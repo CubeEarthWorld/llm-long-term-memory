@@ -34,12 +34,7 @@ const CLI_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// FNV-1a over the parts (stable across runs and platforms, unlike `RandomState`).
 fn key(parts: &[&str]) -> String {
-    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
-    for p in parts {
-        for b in p.bytes().chain([0xFF]) {
-            h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01B3);
-        }
-    }
+    let h = parts.iter().fold(crate::FNV1A_OFFSET, |h, p| crate::fnv1a_update(crate::fnv1a_update(h, p.as_bytes()), &[0xFF]));
     format!("{h:016x}")
 }
 

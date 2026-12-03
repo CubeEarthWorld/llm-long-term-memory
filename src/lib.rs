@@ -53,7 +53,7 @@ pub use store::Store;
 pub use text::cues;
 pub use time::{fmt_local, system_clock, Clock, ManualClock};
 pub use trace::Trace;
-pub use vector::dot as vector_dot;
+pub use vector::{dot as vector_dot, normalized as vector_normalized};
 
 /// Errors from a store, an embedder or an adjudicator: any error type, boxed.
 pub type Error = Box<dyn std::error::Error + Send + Sync>;

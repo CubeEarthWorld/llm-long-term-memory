@@ -616,3 +616,31 @@ fn an_unusable_older_twin_never_hides_a_usable_text_match() {
     let id = insert(&mut s, "user plays go", 1.0, "");
     assert!(matches!(s.remember("user plays go", 1.0, "").unwrap(), Remembered::Reinforced(t) if t.id == id));
 }
+
+#[test]
+fn cluster_seed_rejects_unnormalized_query() {
+    let (mut s, clock) = build(cfg());
+    insert(&mut s, "user lives in Tokyo", 1.0, "");
+    clock.advance(10.0);
+    let seed_id = insert(&mut s, "user lives in Osaka", 1.0, "user lives in Tokyo");
+    let big_q = vec![10.0; 128];
+    assert!(s.cluster_seed(&seed_id, &big_q).unwrap().is_empty());
+}
+
+#[test]
+fn gists_saturate_last_recall_without_underflow() {
+    let (mut s, clock) = build(Config { max_stability: 1e18, ..cfg() });
+    clock.set(-(1i64 << 60) as f64);
+    insert(&mut s, "user likes green tea", 1.0, "");
+    clock.advance(10.0);
+    insert(&mut s, "user likes roasted green tea", 1.0, "user likes green tea");
+    let reports = s.dream(&mut |req: &engram::DreamRequest| {
+        Ok(engram::DreamDecision {
+            memories: vec!["user likes roasted green tea".into()],
+            absorbed_ids: req.members.iter().skip(1).map(|m| m.id.clone()).collect(),
+        })
+    }, Some(1)).unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].action, engram::DreamAction::Replace);
+    assert!(reports[0].after[0].last_recall <= clock.get() as i64);
+}

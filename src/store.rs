@@ -9,11 +9,11 @@
 //! under [`LIST_MAX`] traces of a model — search is exact.
 
 use crate::storage::{Hit, Storage, View, Write};
-use crate::vector::{dot, normalized};
+use crate::vector::{dot, dot_le, normalized};
 use crate::{Result, Trace};
 use redb::{Database, ReadableTable, TableDefinition, TableHandle, WriteTransaction};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
@@ -22,7 +22,9 @@ pub const LIST_MAX: u64 = 512;
 /// A store file shorter than this (but not empty) is truncated, not a database.
 const MIN_FILE: u64 = 1024;
 /// Pages redb keeps in RAM (the OS page cache keeps the rest warm).
-const CACHE_BYTES: usize = 1 << 30;
+const CACHE_BYTES: usize = 128 << 20;
+/// Leading tag byte for compact binary rows (legacy JSON rows start with `b'['`).
+const ROW_BIN_TAG: u8 = 0x01;
 /// Vectors a similarity search reads, from the lists with the nearest centroids: a
 /// model with fewer is searched exactly, a larger one in about the same time.
 const PROBE_VECTORS: u64 = 8192;
@@ -65,10 +67,29 @@ struct List {
     centroid: Vec<f32>,
 }
 
+/// 256-bit mask of stability bands that currently hold at least one row.
+type BandMask = [u64; 4];
+/// One IVF scan hit before row hydration: `(cosine, id, list_id)`.
+type Candidate = (f64, String, u32);
+
 /// The bundled [`Storage`]: a redb file with an IVF index (see the module docs).
 pub struct Store {
     db: Database,
     lists: RwLock<HashMap<String, Arc<Vec<List>>>>,
+    bands: RwLock<Option<BandMask>>,
+}
+
+fn band_has(mask: &BandMask, b: u8) -> bool {
+    (mask[(b >> 6) as usize] & (1u64 << (b & 63))) != 0
+}
+
+fn band_set(mask: &mut BandMask, b: u8, on: bool) {
+    let bit = 1u64 << (b & 63);
+    if on {
+        mask[(b >> 6) as usize] |= bit;
+    } else {
+        mask[(b >> 6) as usize] &= !bit;
+    }
 }
 
 fn floats(b: &[u8]) -> Vec<f32> {
@@ -85,24 +106,70 @@ fn entry_bytes(head: u64, v: &[f32]) -> Vec<u8> {
 }
 
 fn meta(t: &Trace) -> Vec<u8> {
-    serde_json::to_vec(&(&t.text, t.created_at, &t.tz, t.last_recall, t.stability, t.consolidated, &t.cue, &t.model_id))
-        .expect("trace meta serialises")
+    let cap = 1 + 25 + 16 + t.text.len() + t.tz.len() + t.cue.len() + t.model_id.len();
+    let mut out = Vec::with_capacity(cap);
+    out.push(ROW_BIN_TAG);
+    out.extend_from_slice(&t.created_at.to_le_bytes());
+    out.extend_from_slice(&t.last_recall.to_le_bytes());
+    out.extend_from_slice(&t.stability.to_le_bytes());
+    out.push(u8::from(t.consolidated));
+    for s in [&t.text, &t.tz, &t.cue, &t.model_id] {
+        out.extend_from_slice(&u32::try_from(s.len()).expect("trace field fits in u32").to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+    out
+}
+
+fn trace_bin(id: &str, mut b: &[u8], vector: Vec<f32>) -> Option<Trace> {
+    let take_str = |b: &mut &[u8]| -> Option<String> {
+        let (len, rest) = b.split_first_chunk::<4>()?;
+        let n = u32::from_le_bytes(*len) as usize;
+        let (s, rest) = rest.split_at_checked(n)?;
+        *b = rest;
+        Some(std::str::from_utf8(s).ok()?.to_owned())
+    };
+    let (&header, rest) = b.split_first_chunk::<25>()?;
+    b = rest;
+    let created_at = i64::from_le_bytes(header[0..8].try_into().ok()?);
+    let last_recall = i64::from_le_bytes(header[8..16].try_into().ok()?);
+    let stability = f64::from_le_bytes(header[16..24].try_into().ok()?);
+    let consolidated = match header[24] {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    if !stability.is_finite() {
+        return None;
+    }
+    let text = take_str(&mut b)?;
+    let tz = take_str(&mut b)?;
+    let cue = take_str(&mut b)?;
+    let model_id = take_str(&mut b)?;
+    if !b.is_empty() {
+        return None;
+    }
+    Some(Trace { id: id.to_owned(), text, created_at, tz, last_recall, stability, consolidated, cue, model_id, vector })
 }
 
 fn trace(id: &str, row: &[u8], vector: Vec<f32>) -> Option<Trace> {
-    let v: Value = serde_json::from_slice(row).ok()?;
-    Some(Trace {
-        id: id.to_owned(),
-        text: v[0].as_str()?.to_owned(),
-        created_at: v[1].as_i64()?,
-        tz: v[2].as_str()?.to_owned(),
-        last_recall: v[3].as_i64()?,
-        stability: v[4].as_f64()?,
-        consolidated: v[5].as_bool()?,
-        cue: v[6].as_str()?.to_owned(),
-        model_id: v[7].as_str()?.to_owned(),
-        vector,
-    })
+    if let Some((&ROW_BIN_TAG, rest)) = row.split_first() {
+        return trace_bin(id, rest, vector);
+    }
+    let Value::Array(mut a) = serde_json::from_slice::<Value>(row).ok()? else { return None };
+    if a.len() < 8 {
+        return None;
+    }
+    let mut it = a.drain(..8);
+    let take_s = |v: Option<Value>| match v? { Value::String(s) => Some(s), _ => None };
+    let text = take_s(it.next())?;
+    let created_at = it.next()?.as_i64()?;
+    let tz = take_s(it.next())?;
+    let last_recall = it.next()?.as_i64()?;
+    let stability = it.next()?.as_f64()?;
+    let consolidated = it.next()?.as_bool()?;
+    let cue = take_s(it.next())?;
+    let model_id = take_s(it.next())?;
+    Some(Trace { id: id.to_owned(), text, created_at, tz, last_recall, stability, consolidated, cue, model_id, vector })
 }
 
 /// What a row that cannot be decoded is read as: no text, so the engine cannot use it.
@@ -195,7 +262,30 @@ impl Store {
             tx.delete_table(OLD_TEXT)?;
         }
         tx.commit()?;
-        Ok(Self { db, lists: RwLock::new(HashMap::new()) })
+        Ok(Self { db, lists: RwLock::new(HashMap::new()), bands: RwLock::new(None) })
+    }
+
+    /// Which stability bands currently hold at least one row (lazily populated, then updated on commit).
+    fn band_mask(&self) -> Result<[u64; 4]> {
+        if let Some(m) = *self.bands.read().unwrap_or_else(|e| e.into_inner()) {
+            return Ok(m);
+        }
+        let rx = self.db.begin_read()?;
+        let table = rx.open_table(BAND)?;
+        let mut mask = [0u64; 4];
+        let mut next_b = 0u16;
+        while next_b <= 255 {
+            match table.range((next_b as u8, i64::MIN, "")..)?.next() {
+                Some(item) => {
+                    let b = item?.0.value().0;
+                    band_set(&mut mask, b, true);
+                    next_b = u16::from(b) + 1;
+                }
+                None => break,
+            }
+        }
+        *self.bands.write().unwrap_or_else(|e| e.into_inner()) = Some(mask);
+        Ok(mask)
     }
 
     /// The lists of `model` (centroids are read once, then shared).
@@ -222,10 +312,6 @@ impl Store {
     }
 
     /// Full traces for `ids`, in that order (missing ids are skipped).
-    fn rows(&self, ids: &[String]) -> Result<Vec<Trace>> {
-        self.rows_in(&self.db.begin_read()?, ids)
-    }
-
     fn rows_in(&self, rx: &redb::ReadTransaction, ids: &[String]) -> Result<Vec<Trace>> {
         let (rows, listed, lists) = (rx.open_table(ROWS)?, rx.open_table(LISTED)?, rx.open_table(LISTS)?);
         let mut out = Vec::with_capacity(ids.len());
@@ -326,17 +412,7 @@ impl Store {
     }
 }
 
-/// Persists or removes a centroid entry.
-fn save_list(centroids: &mut redb::Table<'_, (&'static str, u32), &'static [u8]>, model: &str, l: &List) -> Result<()> {
-    if l.size == 0 {
-        centroids.remove((model, l.id))?;
-    } else {
-        centroids.insert((model, l.id), entry_bytes(l.size, &l.centroid).as_slice())?;
-    }
-    Ok(())
-}
-
-/// One write transaction's tables, and the lists it changed.
+/// One write transaction's tables, and the lists and bands it changed.
 struct Tx<'t> {
     cache: &'t RwLock<HashMap<String, Arc<Vec<List>>>>,
     rows: redb::Table<'t, &'static str, &'static [u8]>,
@@ -350,6 +426,9 @@ struct Tx<'t> {
     centroids: redb::Table<'t, (&'static str, u32), &'static [u8]>,
     meta: redb::Table<'t, &'static str, u64>,
     touched: HashMap<String, Vec<List>>,
+    dirty_centroids: HashMap<String, HashSet<u32>>,
+    band_added: [u64; 4],
+    band_maybe_empty: [u64; 4],
 }
 
 impl Tx<'_> {
@@ -366,10 +445,10 @@ impl Tx<'_> {
     /// Removes a row that cannot be decoded, with every index entry it has. Its keys are
     /// unknown, so the indexes are searched by id: a full pass, taken only to heal damage.
     fn purge(&mut self, id: &str) -> Result<()> {
-        fn keys<K: redb::Key + 'static, V: redb::Value + 'static>(
+        fn keys<K: redb::Key + 'static, V: redb::Value + 'static, T>(
             t: &redb::Table<'_, K, V>,
-            pick: impl Fn(K::SelfType<'_>) -> Option<String>,
-        ) -> Result<Vec<String>> {
+            pick: impl Fn(K::SelfType<'_>) -> Option<T>,
+        ) -> Result<Vec<T>> {
             let mut out = Vec::new();
             for item in t.iter()? {
                 out.extend(pick(item?.0.value()));
@@ -387,14 +466,12 @@ impl Tx<'_> {
         for text in keys(&self.text, |(t, i)| (i == id).then(|| t.to_owned()))? {
             self.text.remove((text.as_str(), id))?;
         }
-        let created: Vec<i64> = keys(&self.created, |(c, i)| (i == id).then(|| c.to_string()))?.iter().filter_map(|c| c.parse().ok()).collect();
-        for c in created {
+        for c in keys(&self.created, |(c, i)| (i == id).then_some(c))? {
             self.created.remove((c, id))?;
         }
-        let bands: Vec<(u8, i64)> =
-            keys(&self.band, |(b, l, i)| (i == id).then(|| format!("{b} {l}")))?.iter().filter_map(|k| k.split_once(' ').and_then(|(b, l)| Some((b.parse().ok()?, l.parse().ok()?)))).collect();
-        for (b, l) in bands {
+        for (b, l) in keys(&self.band, |(b, l, i)| (i == id).then_some((b, l)))? {
             self.band.remove((b, l, id))?;
+            band_set(&mut self.band_maybe_empty, b, true);
         }
         self.listed.remove(id)?;
         Ok(())
@@ -454,12 +531,38 @@ impl Tx<'_> {
         }
         let centroid = normalized(&sum.iter().map(|&x| x as f32).collect::<Vec<_>>());
         let l = List { id, size, centroid };
-        self.save_list(model, &l)?;
+        self.mark_centroid(model, id);
         Ok(l)
     }
 
-    fn save_list(&mut self, model: &str, l: &List) -> Result<()> {
-        save_list(&mut self.centroids, model, l)
+    fn mark_centroid(&mut self, model: &str, id: u32) {
+        self.dirty_centroids.entry(model.to_owned()).or_default().insert(id);
+    }
+
+    /// Flushes deferred centroid writes and computes final band-mask deltas right before commit.
+    fn finish(mut self) -> Result<(HashMap<String, Vec<List>>, BandMask, BandMask)> {
+        for (model, ids) in &self.dirty_centroids {
+            let lists = self.touched.get(model);
+            for &id in ids {
+                match lists.and_then(|ls| ls.iter().find(|l| l.id == id)).filter(|l| l.size > 0) {
+                    Some(l) => {
+                        self.centroids.insert((model.as_str(), id), entry_bytes(l.size, &l.centroid).as_slice())?;
+                    }
+                    None => {
+                        self.centroids.remove((model.as_str(), id))?;
+                    }
+                }
+            }
+        }
+        let mut band_cleared = [0u64; 4];
+        for b in 0..=u8::MAX {
+            if band_has(&self.band_maybe_empty, b) {
+                let has = self.band.range((b, i64::MIN, "")..)?.next().transpose()?.is_some_and(|(k, _)| k.value().0 == b);
+                band_set(&mut self.band_added, b, has);
+                band_set(&mut band_cleared, b, !has);
+            }
+        }
+        Ok((self.touched, self.band_added, band_cleared))
     }
 
     /// Files the vector of `t` in the list with the nearest centroid; splits it when full.
@@ -483,20 +586,16 @@ impl Tx<'_> {
                 lists.len() - 1
             }
         };
-        let list_id = {
+        let (list_id, over) = {
             let lists = self.lists_of(model)?;
-            lists[at].size = lists[at].size.saturating_add(1);
-            lists[at].id
+            let prev = lists[at].size;
+            lists[at].size = prev.saturating_add(1);
+            (lists[at].id, prev)
         };
         self.lists.insert((model, list_id, t.id.as_str()), entry_bytes(t.created_at as u64, &t.vector).as_slice())?;
         self.listed.insert(t.id.as_str(), list_id)?;
-        let (list_size, over) = {
-            let l = &self.touched.get(model).expect("just inserted")[at];
-            save_list(&mut self.centroids, model, l)?;
-            (l.size, l.size.saturating_sub(1))
-        };
-        let _ = list_size;
-        if over >= LIST_MAX && over % LIST_MAX == 0 && (over / LIST_MAX).is_power_of_two() {
+        self.mark_centroid(model, list_id);
+        if over >= LIST_MAX && over.is_power_of_two() {
             self.split(model, list_id)?;
         }
         Ok(())
@@ -509,20 +608,10 @@ impl Tx<'_> {
         let lists = self.lists_of(model)?;
         if let Some(i) = lists.iter().position(|l| l.id == list) {
             lists[i].size = lists[i].size.saturating_sub(1);
-            let encoded = if lists[i].size == 0 {
+            if lists[i].size == 0 {
                 lists.remove(i);
-                None
-            } else {
-                Some(entry_bytes(lists[i].size, &lists[i].centroid))
-            };
-            match encoded {
-                None => {
-                    self.centroids.remove((model, list))?;
-                }
-                Some(b) => {
-                    self.centroids.insert((model, list), b.as_slice())?;
-                }
             }
+            self.mark_centroid(model, list);
         }
         Ok(())
     }
@@ -541,8 +630,8 @@ impl Tx<'_> {
             members.push((id.to_owned(), created_at as i64, floats(vector)));
         }
         let Some(first) = members.first().map(|m| m.2.clone()) else { return Ok(()) };
-        if members.iter().any(|m| m.2.len() != first.len()) {
-            return Err("damaged list entry".into()); // a list holds one dimension: never a panic in dot()
+        if members.iter().any(|m| m.2.len() != first.len() || !m.2.iter().all(|x| x.is_finite())) {
+            return Err("damaged list entry".into()); // a list holds one finite dimension: never a panic or NaN centroid
         }
         let far = members.iter().min_by(|a, b| dot(&a.2, &first).total_cmp(&dot(&b.2, &first))).expect("members").2.clone();
         let mut c = [first, far];
@@ -576,19 +665,13 @@ impl Tx<'_> {
             self.lists.insert((model, new, m.0.as_str()), entry_bytes(m.1 as u64, &m.2).as_slice())?;
             self.listed.insert(m.0.as_str(), new)?;
         }
-        let (old_bytes, fresh_bytes) = {
-            let lists = self.lists_of(model)?;
-            let i = lists.iter().position(|l| l.id == list).expect("listed");
-            lists[i].size = lists[i].size.saturating_sub(moved);
-            lists[i].centroid = c[0].clone();
-            let old_bytes = entry_bytes(lists[i].size, &lists[i].centroid);
-            let fresh = List { id: new, size: moved, centroid: c[1].clone() };
-            let fresh_bytes = entry_bytes(fresh.size, &fresh.centroid);
-            lists.push(fresh);
-            (old_bytes, fresh_bytes)
-        };
-        self.centroids.insert((model, list), old_bytes.as_slice())?;
-        self.centroids.insert((model, new), fresh_bytes.as_slice())?;
+        let lists = self.lists_of(model)?;
+        let i = lists.iter().position(|l| l.id == list).expect("listed");
+        lists[i].size = members.len() as u64 - moved;
+        lists[i].centroid = c[0].clone();
+        lists.push(List { id: new, size: moved, centroid: c[1].clone() });
+        self.mark_centroid(model, list);
+        self.mark_centroid(model, new);
         Ok(())
     }
 
@@ -601,13 +684,17 @@ impl Tx<'_> {
         if !t.consolidated {
             self.labile.insert((t.model_id.as_str(), t.id.as_str()), ())?;
         }
-        self.band.insert((t.band(), t.last_recall, t.id.as_str()), t.created_at)?;
+        let b = t.band();
+        self.band.insert((b, t.last_recall, t.id.as_str()), t.created_at)?;
+        band_set(&mut self.band_added, b, true);
         Ok(())
     }
 
     fn drop_state(&mut self, t: &Trace) -> Result<()> {
         self.labile.remove((t.model_id.as_str(), t.id.as_str()))?;
-        self.band.remove((t.band(), t.last_recall, t.id.as_str()))?;
+        let b = t.band();
+        self.band.remove((b, t.last_recall, t.id.as_str()))?;
+        band_set(&mut self.band_maybe_empty, b, true);
         Ok(())
     }
 
@@ -701,6 +788,11 @@ impl Storage for Store {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        if let View::Band { band, .. } = view
+            && !band_has(&self.band_mask()?, band)
+        {
+            return Ok(Vec::new());
+        }
         let rx = self.db.begin_read()?;
         let mut ids = Vec::new();
         self.scan_in(&rx, view, |id| {
@@ -717,6 +809,11 @@ impl Storage for Store {
         if view == View::All {
             return Ok(self.db.begin_read()?.open_table(META)?.get("count")?.map_or(0, |v| v.value()) as usize);
         }
+        if let View::Band { band, .. } = view
+            && !band_has(&self.band_mask()?, band)
+        {
+            return Ok(0);
+        }
         let mut n = 0;
         self.scan(view, |_| {
             n += 1;
@@ -728,6 +825,11 @@ impl Storage for Store {
     fn count_up_to(&self, view: View<'_>, limit: usize) -> Result<usize> {
         if view == View::All {
             return Ok(self.count(view)?.min(limit));
+        }
+        if let View::Band { band, .. } = view
+            && !band_has(&self.band_mask()?, band)
+        {
+            return Ok(0);
         }
         let mut n = 0;
         if limit > 0 {
@@ -742,19 +844,21 @@ impl Storage for Store {
     /// Reads the lists with the nearest centroids until [`PROBE_VECTORS`] vectors have been
     /// read, so the cost is bounded (plus one dot product per centroid), not the store size.
     fn near(&self, q: &[f32], model_id: &str, min_cos: f64, k: usize, stated_by: Option<i64>) -> Result<Vec<Hit>> {
+        if k == 0 {
+            return Ok(Vec::new());
+        }
         let all = self.lists_of(model_id)?;
         let mut lists: Vec<(f64, &List)> = all.iter().filter(|l| l.centroid.len() == q.len()).map(|l| (dot(&l.centroid, q), l)).collect();
         lists.sort_by(|a, b| b.0.total_cmp(&a.0));
         let rx = self.db.begin_read()?;
         let table = rx.open_table(LISTS)?;
-        let order = |a: &(f64, String), b: &(f64, String)| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1));
+        let order = |a: &Candidate, b: &Candidate| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1));
         // The `keep` best hits, sorted, and whether others were dropped. Only a hit that can
         // still enter the best `keep` is copied; the buffer is cut back to them whenever it
         // doubles, so the cost is a pass and a partial selection, not a sort of every hit.
-        let scan = |keep: usize| -> Result<(Vec<(f64, String)>, bool)> {
-            let mut best: Vec<(f64, String)> = Vec::new();
+        let scan = |keep: usize| -> Result<(Vec<Candidate>, bool)> {
+            let mut best: Vec<Candidate> = Vec::new();
             let mut bar: Option<(f64, String)> = None; // the `keep`-th best so far
-            let mut buf = vec![0.0f32; q.len()]; // one buffer: no allocation per vector read
             let mut read = 0;
             'lists: for (_, l) in &lists {
                 for item in table.range((model_id, l.id, "")..)? {
@@ -771,18 +875,15 @@ impl Storage for Store {
                     if stated_by.is_some_and(|s| created_at as i64 > s) {
                         continue;
                     }
-                    for (x, c) in buf.iter_mut().zip(raw.as_chunks::<4>().0) {
-                        *x = f32::from_le_bytes(*c);
-                    }
-                    let cos = dot(&buf, q);
+                    let cos = dot_le(raw, q);
                     if cos < min_cos || bar.as_ref().is_some_and(|(c, i)| c.total_cmp(&cos).then_with(|| id.cmp(i.as_str())).is_ge()) {
                         continue;
                     }
-                    best.push((cos, id.to_owned()));
+                    best.push((cos, id.to_owned(), list));
                     if best.len() >= keep.saturating_mul(2) {
                         best.select_nth_unstable_by(keep - 1, order);
                         best.truncate(keep);
-                        bar = Some(best[keep - 1].clone());
+                        bar = Some((best[keep - 1].0, best[keep - 1].1.clone()));
                     }
                 }
             }
@@ -791,23 +892,28 @@ impl Storage for Store {
             best.truncate(keep);
             Ok((best, dropped || bar.is_some()))
         };
+        let rows_table = rx.open_table(ROWS)?;
         // Rows are read k at a time: an unreadable one is skipped and the next best takes
         // its place (matched by id, so no cosine shifts onto another trace). The first scan
         // keeps k hits; only when unreadable rows leave fewer than k, and hits were dropped, all are kept.
-        let mut keep = k.max(1);
+        let mut keep = k;
         loop {
             let (best, dropped) = scan(keep)?;
             let mut out = Vec::with_capacity(k.min(best.len()));
-            for chunk in best.chunks(k.max(1)) {
+            for (cos, id, list) in &best {
                 if out.len() >= k {
                     break;
                 }
-                let ids: Vec<String> = chunk.iter().map(|b| b.1.clone()).collect();
-                let mut traces: HashMap<String, Trace> = self.rows(&ids)?.into_iter().map(|t| (t.id.clone(), t)).collect();
-                out.extend(chunk.iter().filter_map(|(cos, id)| traces.remove(id).map(|trace| Hit { cos: *cos, trace })));
+                let Some(row) = rows_table.get(id.as_str())? else { continue };
+                let mut t = trace(id, row.value(), Vec::new()).unwrap_or_else(|| unreadable(id));
+                if t.model_id == model_id
+                    && let Some(entry) = table.get((model_id, *list, id.as_str()))?
+                {
+                    t.vector = split_entry(entry.value()).map_or_else(Vec::new, |(_, f)| floats(f));
+                }
+                out.push(Hit { cos: *cos, trace: t });
             }
             if out.len() >= k || !dropped {
-                out.truncate(k);
                 return Ok(out);
             }
             keep = usize::MAX;
@@ -819,7 +925,7 @@ impl Storage for Store {
     fn write(&mut self, writes: &[Write<'_>]) -> Result<()> {
         let mut wx = self.db.begin_write()?;
         wx.set_durability(redb::Durability::Eventual);
-        let touched = {
+        let (touched, band_added, band_cleared) = {
             let mut tx = Tx {
                 cache: &self.lists,
                 rows: wx.open_table(ROWS)?,
@@ -833,15 +939,23 @@ impl Storage for Store {
                 centroids: wx.open_table(CENTROIDS)?,
                 meta: wx.open_table(META)?,
                 touched: HashMap::new(),
+                dirty_centroids: HashMap::new(),
+                band_added: [0; 4],
+                band_maybe_empty: [0; 4],
             };
             for w in writes {
                 tx.apply(w)?;
             }
-            tx.touched
+            tx.finish()?
         };
         wx.commit()?;
         let mut cache = self.lists.write().unwrap_or_else(|e| e.into_inner());
         cache.extend(touched.into_iter().map(|(m, l)| (m, Arc::new(l))));
+        if let Some(ref mut mask) = *self.bands.write().unwrap_or_else(|e| e.into_inner()) {
+            for i in 0..4 {
+                mask[i] = (mask[i] | band_added[i]) & !band_cleared[i];
+            }
+        }
         Ok(())
     }
 
@@ -860,6 +974,7 @@ impl Storage for Store {
         create_tables(&wx)?;
         wx.commit()?;
         self.lists.write().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.bands.write().unwrap_or_else(|e| e.into_inner()) = Some([0; 4]);
         Ok(())
     }
 }
