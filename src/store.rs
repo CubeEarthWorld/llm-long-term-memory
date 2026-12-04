@@ -1,4 +1,4 @@
-//! First-Principles O(1) Cold-Open Sectioned Binary Snapshot (`ENG3`) + Append-Only CRC32 WAL (`ENW3`).
+//! First-Principles O(1) Cold-Open Sectioned Binary Snapshot (`LOM1`) + Append-Only CRC32 WAL (`LMW1`).
 //!
 //! Physical decomposition:
 //! - `open(path, cfg)` reads ONLY the 128-byte snapshot header + bounded WAL (`<= wal_compact_threshold`) -> **O(1)**.
@@ -12,10 +12,10 @@
 
 use crate::dream::{DreamDecision, DreamRequest};
 use crate::engine::{
-    Config, ConsolidationReport, DefaultPolicy, EncodingMode, Engram, MemoryKind, MemoryPolicy,
-    ObserveOutcome, Perspective, Recall, Recalled, Stats, Trace, clean_text, compute_dense_stats,
-    hash_ns_text, hybrid_relevance, log_strength, normalize_ns, retrievability_finite,
-    select_mmr_pack,
+    Config, ConsolidationReport, DefaultPolicy, EncodingMode, MemoryKind, MemoryPolicy,
+    ObserveOutcome, OneMemory, Perspective, Recall, Recalled, Stats, Trace, clean_text,
+    compute_dense_stats, hash_ns_text, hybrid_relevance, log_strength, normalize_ns,
+    retrievability_finite, select_mmr_pack,
 };
 use crate::index::{FlatCsrIndex, HybridIndex, extract_entities, fnv1a_64};
 use crate::quant::{MAX_VEC_DIM, QuantVec, choose_head_dim, dot_i8_i32, find_min, norm_i8};
@@ -25,11 +25,11 @@ use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const SNAP_MAGIC: &[u8; 4] = b"ENG3";
-const SNAP_VER: u32 = 3;
+const SNAP_MAGIC: &[u8; 4] = b"LOM1";
+const SNAP_VER: u32 = 1;
 const HEADER_LEN: usize = 128;
 const PACKED_META_LEN: usize = 88;
-const WAL_MAGIC: &[u8; 4] = b"ENW3";
+const WAL_MAGIC: &[u8; 4] = b"LMW1";
 const MAX_STR_BYTES: usize = 65_536;
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 
@@ -92,25 +92,25 @@ impl SnapHeader {
 
     fn decode(b: &[u8; HEADER_LEN], actual_len: u64) -> Result<Self, String> {
         if &b[0..4] != SNAP_MAGIC {
-            return Err("invalid ENG3 snapshot magic".into());
+            return Err("invalid LOM1 snapshot magic".into());
         }
         let ver = u32::from_le_bytes(b[4..8].try_into().unwrap());
         if ver != SNAP_VER {
-            return Err(format!("unsupported ENG3 version {ver}"));
+            return Err(format!("unsupported LOM1 version {ver}"));
         }
         let expected_crc = u32::from_le_bytes(b[124..128].try_into().unwrap());
         if crc32(&b[..124]) != expected_crc {
-            return Err("corrupt ENG3 header checksum".into());
+            return Err("corrupt LOM1 header checksum".into());
         }
         let dim = u32::from_le_bytes(b[8..12].try_into().unwrap());
         let head_dim = u32::from_le_bytes(b[12..16].try_into().unwrap());
         let tail_dim = u32::from_le_bytes(b[16..20].try_into().unwrap());
         if dim as usize > MAX_VEC_DIM || head_dim + tail_dim != dim {
-            return Err("invalid ENG3 vector dimensions".into());
+            return Err("invalid LOM1 vector dimensions".into());
         }
         let file_len = u64::from_le_bytes(b[112..120].try_into().unwrap());
         if file_len > actual_len {
-            return Err("truncated ENG3 snapshot file".into());
+            return Err("truncated LOM1 snapshot file".into());
         }
         Ok(Self {
             dim,
@@ -284,8 +284,8 @@ fn lock_path_for(base: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Persistent O(1) Cold-Open ENGRAM v2.3 Store.
-pub struct EngramStore {
+/// Persistent O(1) Cold-Open LLM One Memory Store.
+pub struct MemoryStore {
     path: PathBuf,
     wal_path: PathBuf,
     _lock: FileLock,
@@ -301,7 +301,7 @@ pub struct EngramStore {
     default_model_id: String,
 }
 
-impl EngramStore {
+impl MemoryStore {
     /// **O(1) Cold Open**: reads ONLY the 128-byte snapshot header + bounded WAL delta.
     pub fn open(path: &Path, cfg: Config) -> Result<Self, String> {
         Self::open_with_policy(path, cfg, Box::new(DefaultPolicy))
@@ -322,7 +322,7 @@ impl EngramStore {
                 } else if actual_len == 0 {
                     (None, None)
                 } else {
-                    return Err("truncated ENG3 snapshot header".into());
+                    return Err("truncated LOM1 snapshot header".into());
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
@@ -1081,9 +1081,9 @@ impl EngramStore {
         Ok(())
     }
 
-    /// Loads full in-memory `Engram` snapshot + WAL (for `dream()` or `compact()`).
-    pub fn materialize(&mut self) -> Result<Engram, String> {
-        let mut eng = Engram::new(self.cfg.clone())?;
+    /// Loads full in-memory `OneMemory` snapshot + WAL (for `dream()` or `compact()`).
+    pub fn materialize(&mut self) -> Result<OneMemory, String> {
+        let mut eng = OneMemory::new(self.cfg.clone())?;
         eng.set_defaults(self.default_tz.clone(), self.default_model_id.clone());
         eng.next_id = self.next_id;
         self.ensure_hot()?;
@@ -1111,7 +1111,7 @@ impl EngramStore {
         Ok(eng)
     }
 
-    /// Atomically compacts Snapshot + WAL into a clean sectioned `ENG3` snapshot, pruning decayed
+    /// Atomically compacts Snapshot + WAL into a clean sectioned `LOM1` snapshot, pruning decayed
     /// & over-capacity traces, building Flat CSR Lex/Graph, and truncating `<path>.wal`.
     pub fn compact(&mut self, now: f64) -> Result<Vec<u64>, String> {
         let mut eng = self.materialize()?;
@@ -1177,9 +1177,9 @@ impl EngramStore {
         Ok(rep)
     }
 
-    /// Writes a complete sectioned `ENG3` snapshot atomically (`.tmp` -> `rename`) and clears WAL.
-    pub fn write_snapshot_from_engine(&mut self, eng: &Engram) -> Result<(), String> {
-        let tmp = self.path.with_extension("eng3.tmp");
+    /// Writes a complete sectioned `LOM1` snapshot atomically (`.tmp` -> `rename`) and clears WAL.
+    pub fn write_snapshot_from_engine(&mut self, eng: &OneMemory) -> Result<(), String> {
+        let tmp = self.path.with_extension("lom1.tmp");
         let mut ordered: Vec<&Trace> = eng.traces.values().collect();
         ordered.sort_unstable_by_key(|t| t.id);
         let count = ordered.len();

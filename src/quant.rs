@@ -1,6 +1,6 @@
 //! Symmetric Int8 quantization & Split-SoA Head/Tail SIMD vector slab.
 //!
-//! Formally verified in `formal/engram_v23_verify.mlw`:
+//! Formally verified in `formal/one_memory_verify.mlw`:
 //! - `Int8Quantization`: `safe_scale > 0`, coordinate error `<= 1/254`.
 //! - `Int8DotNoOverflow`: pure 32-lane `i32` dot product never overflows for `dim <= 16_384`.
 //! - `ScaleFactorOrderInvariance`: hoisting `q.scale` preserves strict Top-K ranking.

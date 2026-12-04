@@ -1,16 +1,16 @@
 [package]
-name = "llm-long-term-memory"
+name = "llm-one-memory"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "ENGRAM v2.3: formally verified, O(1) cold-open, dual-process Int8 hybrid long-term memory engine for LLMs."
+description = "LLM One Memory: formally verified, O(1) cold-open, dual-process Int8 hybrid memory engine for LLMs."
 license = "MIT"
 repository = "https://github.com/CubeEarthWorld/llm-long-term-memory"
 readme = "README.md"
-exclude = ["data/", "model/", "secrets/", "formal/"]
+exclude = ["formal/"]
 
 [lib]
-name = "engram"
+name = "llm_one_memory"
 
 [dependencies]
 serde_json = { version = "1.0", features = ["preserve_order", "float_roundtrip"] }

@@ -1,4 +1,4 @@
-//! Core ENGRAM v2.3 memory engine:
+//! Core LLM One Memory engine:
 //! - Dual-process encoding: zero-LLM unconscious `observe()` + conscious `remember_explicit()`.
 //! - 4-perspective source monitoring (`User` / `Assistant` / `Thought` / `Affect`) with presets &
 //!   Why3-verified `EpistemicHierarchy` + `GroundedPromotion` (anti-autophagy).
@@ -147,7 +147,7 @@ pub struct DefaultPolicy;
 
 impl MemoryPolicy for DefaultPolicy {}
 
-/// Configuration for ENGRAM v2.3 (validated against all Why3 preconditions).
+/// Configuration for LLM One Memory (validated against all Why3 preconditions).
 #[derive(Clone, Debug)]
 pub struct Config {
     pub capacity: usize,
@@ -196,7 +196,7 @@ pub struct Config {
     pub relative_score: f64,
     pub text_max: usize,
     pub budget_chars: usize,
-    /// WAL delta entries before `EngramStore` auto-compacts into the flat snapshot.
+    /// WAL delta entries before `MemoryStore` auto-compacts into the flat snapshot.
     pub wal_compact_threshold: usize,
     pub ns_quotas: HashMap<String, usize>,
 }
@@ -655,8 +655,8 @@ pub fn log_strength(stability: f64, last_recall: i64, now: f64) -> f64 {
     s.log2() - dt / s
 }
 
-/// In-memory ENGRAM v2.3 Engine (runs identically on native and `wasm32`).
-pub struct Engram {
+/// In-memory LLM One Memory engine (runs identically on native and `wasm32`).
+pub struct OneMemory {
     pub(crate) cfg: Config,
     pub(crate) policy: Box<dyn MemoryPolicy>,
     pub(crate) next_id: u64,
@@ -672,7 +672,7 @@ pub struct Engram {
     default_model_id: String,
 }
 
-impl Engram {
+impl OneMemory {
     pub fn new(cfg: Config) -> Result<Self, String> {
         Self::with_policy(cfg, Box::new(DefaultPolicy))
     }
@@ -1712,7 +1712,7 @@ impl Engram {
     }
 }
 
-/// Shared MMR diversity selector + character-budget pack formatter (used by both `Engram` and `EngramStore`).
+/// Shared MMR diversity selector + character-budget pack formatter (used by both `OneMemory` and `MemoryStore`).
 pub(crate) fn select_mmr_pack<F>(cfg: &Config, mut candidates: Vec<Recalled>, mut sim_fn: F) -> Recall
 where
     F: FnMut(u64, u64) -> f64,

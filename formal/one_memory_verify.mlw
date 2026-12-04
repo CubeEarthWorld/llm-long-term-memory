@@ -1,4 +1,4 @@
-(* ENGRAM v2.3 Formal Verification Specification (Why3 1.8.0 + Z3 / CVC5)
+(* LLM One Memory Formal Verification Specification (Why3 1.8.0 + Z3 / CVC5)
    Covers:
    1. FiniteHumanDecay: R(t) in (0, 1], clock-reversal safety, eventual decay to < eps for ALL kinds (incl. Invariant!)
    2. LogStrengthEvictionEquivalence: log2(S) - dt/S exact order equivalence (zero exp2, underflow-proof)

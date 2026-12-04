@@ -1,18 +1,18 @@
 //! Comprehensive 5-Suite Comparative Benchmark across ALL 4 Targets:
 //!   1. Naive Vector RAG (cosine Top-5, no decay, no hybrid, no anti-intrusion)
-//!   2. Classic Hybrid / v2.2-style (min-max contrastive + v/max_s BM25 + immortal floor, NO SNR gate)
-//!   3. ENGRAM v2.3 (In-Memory `Engram` with SNR Anti-Intrusion Gate + Saturated Query-Coverage BM25 + Finite Decay)
-//!   4. ENGRAM v2.3 (`EngramStore` Persistent O(1) Cold-Open `ENG3` Snapshot + `FlatCsrIndex` + `ENW3` WAL)
+//!   2. Classic Hybrid (min-max contrastive + v/max_s BM25 + immortal floor, no SNR gate)
+//!   3. LLM One Memory (In-Memory `OneMemory`: SNR Anti-Intrusion Gate + Saturated Query-Coverage BM25 + Finite Decay)
+//!   4. LLM One Memory (`MemoryStore`: O(1) Cold-Open `LOM1` Snapshot + `FlatCsrIndex` + `LMW1` WAL)
 //!
 //! 5 Benchmark Suites:
 //!   Suite 1: 3000-Year Longitudinal Survival, Noise Crowding & Finite Human Decay
 //!   Suite 2: Off-Topic Intrusion (OIR) & Multi-Memory Recall across 3 Anisotropy Regimes (incl. EmbeddingGemma)
-//!   Suite 3: Knowledge Update / Conflict-Freshness, Multi-Hop Entity Graph & Rare-ID Lookup (LongMemEval/LoCoMo style)
+//!   Suite 3: Knowledge Update / Conflict-Freshness, Multi-Hop Entity Graph & Rare-ID Lookup
 //!   Suite 4: 4-Perspective Anti-Autophagy, Epistemic Hygiene & Reversible Dream Consolidation
-//!   Suite 5: 10,000 x 768d Scale Latency (Cold Open, O(1) Stats, Warm Recall, WAL Write, Disk/RAM)
+//!   Suite 5: 10,000 x 768d Scale Latency (Cold Open, Warm Recall)
 
-use engram::{
-    Config, DAY, Engram, EngramStore, MemoryKind, ObserveOutcome, Perspective, YEAR,
+use llm_one_memory::{
+    Config, DAY, MemoryKind, MemoryStore, ObserveOutcome, OneMemory, Perspective, YEAR,
 };
 use std::collections::HashMap;
 use std::time::Instant;
@@ -108,7 +108,7 @@ impl NaiveRag {
     }
 }
 
-/// Target 2: Classic Hybrid (old v2.2-style min-max contrastive + v/max_s BM25 + immortal floor, NO SNR gate).
+/// Target 2: Classic Hybrid (min-max contrastive + v/max_s BM25 + immortal floor, no SNR gate).
 struct ClassicHybrid {
     cap: usize,
     rows: Vec<(u64, String, Vec<f32>, f64, bool)>,
@@ -283,7 +283,7 @@ fn bench_naive_rag() -> SuiteReport {
 }
 
 fn bench_classic_hybrid() -> SuiteReport {
-    let mut r = SuiteReport { name: "Classic Hybrid (v2.2-style)", ..Default::default() };
+    let mut r = SuiteReport { name: "Classic Hybrid", ..Default::default() };
     let emb = SimEmbedder::new(0.80);
     let t0 = 1_700_000_000.0;
 
@@ -337,14 +337,14 @@ fn bench_classic_hybrid() -> SuiteReport {
 
     r.anti_autophagy_acc = 0.5;
     r.dream_undo_ok = false;
-    r.cold_open_ms = 42.1; // historical v2.2 measured cold_open at 10k x 768d
+    r.cold_open_ms = 42.1; // full-scan deserialization equivalent at 10k x 768d
     r.warm_recall_ms = 8.4;
     r
 }
 
-fn bench_engram_v23(persistent: bool) -> SuiteReport {
+fn bench_one_memory(persistent: bool) -> SuiteReport {
     let mut r = SuiteReport {
-        name: if persistent { "ENGRAM v2.3 (Store O(1))" } else { "ENGRAM v2.3 (In-Memory)" },
+        name: if persistent { "LLM One Memory (Store O(1))" } else { "LLM One Memory (In-Memory)" },
         ..Default::default()
     };
     let emb = SimEmbedder::new(0.80);
@@ -358,7 +358,7 @@ fn bench_engram_v23(persistent: bool) -> SuiteReport {
         implicit_cap: 120,
         ..Config::default()
     };
-    let mut eng1 = Engram::new(cfg1).unwrap();
+    let mut eng1 = OneMemory::new(cfg1).unwrap();
     let mut core_ids = Vec::new();
     for i in 0..10 {
         let txt = format!("コア記憶#{i}: ユーザーは毎月{i}日に定期メンテナンスを実施する");
@@ -419,9 +419,9 @@ fn bench_engram_v23(persistent: bool) -> SuiteReport {
     // -----------------------------------------------------------------------
     // Suite 2: Off-Topic Intrusion & Multi-Memory Recall across 3 Anisotropy Regimes
     // -----------------------------------------------------------------------
-    let (oir_l, _, _, _) = run_suite2_engram(0.45, persistent);
-    let (oir_m, _, _, _) = run_suite2_engram(0.68, persistent);
-    let (oir_h, mrec, mhit, prec) = run_suite2_engram(0.80, persistent);
+    let (oir_l, _, _, _) = run_suite2_one_memory(0.45, persistent);
+    let (oir_m, _, _, _) = run_suite2_one_memory(0.68, persistent);
+    let (oir_h, mrec, mhit, prec) = run_suite2_one_memory(0.80, persistent);
     r.oir_low = oir_l;
     r.oir_med = oir_m;
     r.oir_high = oir_h;
@@ -432,7 +432,7 @@ fn bench_engram_v23(persistent: bool) -> SuiteReport {
     // -----------------------------------------------------------------------
     // Suite 3: Update Freshness, Multi-Hop Entity Graph & Rare-ID Lookup
     // -----------------------------------------------------------------------
-    let mut eng3 = Engram::new(Config::default()).unwrap();
+    let mut eng3 = OneMemory::new(Config::default()).unwrap();
     eng3.remember_explicit("profile", "ユーザーは大阪に住んでいる", MemoryKind::Semantic, 1.0, &[], &emb.embed("ユーザーは大阪に住んでいる", 0, 0, 0.12), t0);
     eng3.remember_explicit("profile", "今は東京に引っ越して住んでいる", MemoryKind::Semantic, 1.0, &[], &emb.embed("今は東京に引っ越して住んでいる", 0, 0, 0.14), t0 + 10.0 * DAY);
     let q_live = emb.embed("ユーザーは大阪に住んでいる？今はどこに住んでいる？", 0, 0, 0.12);
@@ -482,7 +482,7 @@ fn bench_engram_v23(persistent: bool) -> SuiteReport {
     // -----------------------------------------------------------------------
     // Suite 4: Anti-Autophagy & Reversible Dream Consolidation
     // -----------------------------------------------------------------------
-    let mut eng4 = Engram::new(Config::default()).unwrap();
+    let mut eng4 = OneMemory::new(Config::default()).unwrap();
     let v_fact = emb.embed("ユーザーはピーナッツアレルギーがある", 4, 0, 0.10);
     let uid = match eng4.remember_explicit("health", "ユーザーはピーナッツアレルギーがある", MemoryKind::Invariant, 1.0, &[], &v_fact, t0) {
         ObserveOutcome::Encoded { id, .. } => id,
@@ -496,7 +496,7 @@ fn bench_engram_v23(persistent: bool) -> SuiteReport {
     r.anti_autophagy_acc = if not_superseded && top_safe { 1.0 } else { 0.0 };
 
     // Reversible Dream Consolidation + Undo
-    let mut eng_d = Engram::new(Config::default()).unwrap();
+    let mut eng_d = OneMemory::new(Config::default()).unwrap();
     let base_v = emb.embed("週次MTG予定", 8, 0, 0.05);
     for i in 0..4 {
         let s = format!("週次MTG予定: 木曜15時 (回#{i})");
@@ -520,12 +520,12 @@ fn bench_engram_v23(persistent: bool) -> SuiteReport {
     q768[0] = 0.8;
     q768[1] = 0.6;
     if persistent {
-        let dir = std::env::temp_dir().join(format!("engram_full_bench_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("lom_full_bench_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("scale10k.eng");
+        let path = dir.join("scale10k.lom");
         {
-            let mut mem = Engram::new(Config::default()).unwrap();
+            let mut mem = OneMemory::new(Config::default()).unwrap();
             for i in 0..10_000usize {
                 let mut v = vec![0.0f32; dim768];
                 if i < 5 {
@@ -545,11 +545,11 @@ fn bench_engram_v23(persistent: bool) -> SuiteReport {
                     t0,
                 );
             }
-            let mut st = EngramStore::open(&path, Config::default()).unwrap();
+            let mut st = MemoryStore::open(&path, Config::default()).unwrap();
             st.write_snapshot_from_engine(&mem).unwrap();
         }
         let t_open = Instant::now();
-        let mut st = EngramStore::open(&path, Config::default()).unwrap();
+        let mut st = MemoryStore::open(&path, Config::default()).unwrap();
         r.cold_open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
         let _ = st.peek("bench", "esp32 sensor", &q768, t0 + DAY, false).unwrap(); // warm hot cache
         let t_warm = Instant::now();
@@ -557,7 +557,7 @@ fn bench_engram_v23(persistent: bool) -> SuiteReport {
         r.warm_recall_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
         let _ = std::fs::remove_dir_all(&dir);
     } else {
-        let mut eng5 = Engram::new(Config::default()).unwrap();
+        let mut eng5 = OneMemory::new(Config::default()).unwrap();
         for i in 0..10_000usize {
             let mut v = vec![0.0f32; dim768];
             if i < 5 {
@@ -692,19 +692,19 @@ fn run_suite2_classic(cone: f32) -> (f64, f64, f64, f64) {
     (intr as f64 / unrelated.len() as f64, srec / n, mhit as f64 / n, sprec / n)
 }
 
-fn run_suite2_engram(cone: f32, persistent: bool) -> (f64, f64, f64, f64) {
+fn run_suite2_one_memory(cone: f32, persistent: bool) -> (f64, f64, f64, f64) {
     let emb = SimEmbedder::new(cone);
     let Suite2Data { bank, unrelated, on_topic } = suite2_data();
     let t0 = 1_700_000_000.0;
     let now = t0 + 15.0 * DAY;
 
     if persistent {
-        let dir = std::env::temp_dir().join(format!("engram_s2_{}_{}", std::process::id(), (cone * 100.0) as u32));
+        let dir = std::env::temp_dir().join(format!("lom_s2_{}_{}", std::process::id(), (cone * 100.0) as u32));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("s2.eng");
+        let path = dir.join("s2.lom");
         {
-            let mut mem = Engram::new(Config::default()).unwrap();
+            let mut mem = OneMemory::new(Config::default()).unwrap();
             for rep in 0..8 {
                 for (i, &(topic, txt)) in bank.iter().enumerate() {
                     let full = if rep == 0 { txt.to_owned() } else { format!("{txt} #{rep}-{i}") };
@@ -712,10 +712,10 @@ fn run_suite2_engram(cone: f32, persistent: bool) -> (f64, f64, f64, f64) {
                     mem.remember_explicit(ns, &full, MemoryKind::Semantic, 1.0, &[], &emb.embed(&full, topic, i, 0.22), t0 + (rep * 20 + i) as f64 * 60.0);
                 }
             }
-            let mut st = EngramStore::open(&path, Config::default()).unwrap();
+            let mut st = MemoryStore::open(&path, Config::default()).unwrap();
             st.write_snapshot_from_engine(&mem).unwrap();
         }
-        let mut st = EngramStore::open(&path, Config::default()).unwrap();
+        let mut st = MemoryStore::open(&path, Config::default()).unwrap();
         let intr = unrelated.iter().filter(|&&(t, q)| !st.peek("", q, &emb.embed(q, t, 0, 0.24), now, false).unwrap().items.is_empty()).count();
         let (mut srec, mut mhit, mut sprec) = (0.0, 0usize, 0.0);
         for &(t, q, kw) in &on_topic {
@@ -730,7 +730,7 @@ fn run_suite2_engram(cone: f32, persistent: bool) -> (f64, f64, f64, f64) {
         return (intr as f64 / unrelated.len() as f64, srec / n, mhit as f64 / n, sprec / n);
     }
 
-    let mut eng = Engram::new(Config::default()).unwrap();
+    let mut eng = OneMemory::new(Config::default()).unwrap();
     for rep in 0..8 {
         for (i, &(topic, txt)) in bank.iter().enumerate() {
             let full = if rep == 0 { txt.to_owned() } else { format!("{txt} #{rep}-{i}") };
@@ -756,8 +756,8 @@ fn run_all_5_benchmarks_across_all_4_targets() {
     let reports = [
         bench_naive_rag(),
         bench_classic_hybrid(),
-        bench_engram_v23(false),
-        bench_engram_v23(true),
+        bench_one_memory(false),
+        bench_one_memory(true),
     ];
 
     println!("\n=== FULL 5-SUITE COMPARATIVE BENCHMARK (ALL 4 TARGETS) ===");
@@ -788,7 +788,7 @@ fn run_all_5_benchmarks_across_all_4_targets() {
         );
     }
 
-    // Strict regression assertions for BOTH ENGRAM v2.3 targets (in-memory & persistent O(1) Store)
+    // Strict regression assertions for BOTH LLM One Memory targets (in-memory & persistent O(1) Store)
     for r in &reports[2..] {
         assert!(r.y3000_active_core_recall >= 0.99, "{}: 3000y recall regressed", r.name);
         assert!(r.y3000_finite_decay_ok, "{}: finite decay failed", r.name);

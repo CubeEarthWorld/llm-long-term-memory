@@ -1,5 +1,5 @@
-use engram::{
-    Config, DAY, DreamDecision, Engram, EngramStore, MemoryKind, MemoryPolicy, ObserveOutcome,
+use llm_one_memory::{
+    Config, DAY, DreamDecision, MemoryKind, MemoryPolicy, MemoryStore, ObserveOutcome, OneMemory,
     Perspective, QuantVec, YEAR, fmt_local, retrievability_finite,
 };
 use std::time::Instant;
@@ -33,7 +33,7 @@ fn conscious_and_invariant_memories_naturally_decay_and_can_evict() {
         ..Config::default()
     };
     cfg.validate().unwrap();
-    let mut eng = Engram::new(cfg).unwrap();
+    let mut eng = OneMemory::new(cfg).unwrap();
     let t0 = 1_700_000_000.0;
     let v1 = vec![1.0, 0.0, 0.0, 0.0];
     let v2 = vec![0.0, 1.0, 0.0, 0.0];
@@ -85,7 +85,7 @@ fn conscious_and_invariant_memories_naturally_decay_and_can_evict() {
 #[test]
 fn anti_autophagy_presets_policy_json_and_schedule_consolidation() {
     // 1. Presets
-    let mut factual = Engram::new(Config::factual()).unwrap();
+    let mut factual = OneMemory::new(Config::factual()).unwrap();
     let v = vec![1.0, 0.0, 0.0, 0.0];
     assert!(matches!(
         factual.observe("daily", "仮説: テスト", Perspective::Thought, &[], &v, 100.0),
@@ -105,7 +105,7 @@ fn anti_autophagy_presets_policy_json_and_schedule_consolidation() {
     assert!(Config::from_json(r#"{"conflict_damp": 0.9}"#).is_err());
 
     // 3. Anti-autophagy: Thought cannot supersede Explicit/Invariant & stability capped at 7d
-    let mut c = Engram::new(Config::default()).unwrap();
+    let mut c = OneMemory::new(Config::default()).unwrap();
     let v_fact = vec![1.0, 0.0, 0.0, 0.0];
     let v_th = vec![0.90, 0.435, 0.0, 0.0];
     let ObserveOutcome::Encoded { .. } =
@@ -134,7 +134,7 @@ fn anti_autophagy_presets_policy_json_and_schedule_consolidation() {
         fn salience(&self, _: &str, _: Perspective, _: &[String]) -> f64 { 0.9 }
         fn is_update(&self, text: &str) -> bool { text.contains("やっぱ") }
     }
-    let mut eng = Engram::with_policy(Config::factual(), Box::new(SchedulePolicy)).unwrap();
+    let mut eng = OneMemory::with_policy(Config::factual(), Box::new(SchedulePolicy)).unwrap();
     let v_a = vec![0.85, 0.527, 0.0, 0.0];
     let v_b = vec![0.85, 0.0, 0.527, 0.0];
     let v_c = vec![0.85, 0.0, 0.0, 0.527];
@@ -159,10 +159,10 @@ fn anti_autophagy_presets_policy_json_and_schedule_consolidation() {
 
 #[test]
 fn o1_cold_open_and_wal_crash_recovery_at_10k_768d() {
-    let dir = std::env::temp_dir().join(format!("engram_v23_o1_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("lom_o1_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("memory.engram");
+    let path = dir.join("memory.lom");
 
     let n = 10_000usize;
     let dim = 768usize;
@@ -174,8 +174,8 @@ fn o1_cold_open_and_wal_crash_recovery_at_10k_768d() {
         ..Config::default()
     };
 
-    // Build 10k x 768d engine and write sectioned ENG3 snapshot
-    let mut mem = Engram::new(cfg.clone()).unwrap();
+    // Build 10k x 768d engine and write sectioned LOM1 snapshot
+    let mut mem = OneMemory::new(cfg.clone()).unwrap();
     mem.set_defaults("Asia/Tokyo;+09:00", "gemma2-q4");
     for i in 0..n {
         let v = synth_vec(i as u64 + 1, dim);
@@ -187,7 +187,7 @@ fn o1_cold_open_and_wal_crash_recovery_at_10k_768d() {
     mem.remember_explicit("coding", "Critical Ed25519 token verification fix for project_alpha_7777", MemoryKind::Invariant, 1.0, &["Ed25519".into()], &target_v, t0 + 20_000.0);
 
     {
-        let mut store = EngramStore::open(&path, cfg.clone()).unwrap();
+        let mut store = MemoryStore::open(&path, cfg.clone()).unwrap();
         store.write_snapshot_from_engine(&mem).unwrap();
     }
 
@@ -196,14 +196,14 @@ fn o1_cold_open_and_wal_crash_recovery_at_10k_768d() {
 
     // 1. Measure O(1) Cold Open + O(1) Stats!
     let t_open = Instant::now();
-    let mut store = EngramStore::open(&path, cfg.clone()).unwrap();
+    let mut store = MemoryStore::open(&path, cfg.clone()).unwrap();
     let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
     let t_stats = Instant::now();
     let st = store.stats("").unwrap();
     let stats_ms = t_stats.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(st.records, n + 1);
-    eprintln!("[ENGRAM v2.3 10k x 768d] cold_open={open_ms:.3}ms, o1_stats={stats_ms:.3}ms, disk={:.2}MB", disk_bytes as f64 / 1_048_576.0);
-    // Strict O(1) open bound (typically 0.05–0.5 ms!)
+    eprintln!("[LLM One Memory 10k x 768d] cold_open={open_ms:.3}ms, o1_stats={stats_ms:.3}ms, disk={:.2}MB", disk_bytes as f64 / 1_048_576.0);
+    // Strict O(1) open bound (typically 0.05–0.8 ms)
     assert!(open_ms < 25.0, "O(1) cold open too slow: {open_ms:.3}ms");
 
     // 2. Lazy Recall (Cauchy-Schwarz skips Cold Tails; Cold Arena read only for winners)
@@ -227,17 +227,17 @@ fn o1_cold_open_and_wal_crash_recovery_at_10k_768d() {
         panic!();
     };
     let write_ms = t_write.elapsed().as_secs_f64() * 1000.0;
-    eprintln!("[ENGRAM v2.3 10k x 768d] first_recall={first_recall_ms:.3}ms, warm_recall={warm_recall_ms:.3}ms, wal_write={write_ms:.3}ms");
+    eprintln!("[LLM One Memory 10k x 768d] first_recall={first_recall_ms:.3}ms, warm_recall={warm_recall_ms:.3}ms, wal_write={write_ms:.3}ms");
     drop(store);
 
     // Simulate abrupt power loss: append 7 garbage truncated bytes to WAL!
-    let wal_path = dir.join("memory.engram.wal");
+    let wal_path = dir.join("memory.lom.wal");
     {
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new().append(true).open(&wal_path).unwrap();
         f.write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22, 0x33]).unwrap();
     }
-    let mut reopened = EngramStore::open(&path, cfg).unwrap();
+    let mut reopened = MemoryStore::open(&path, cfg).unwrap();
     assert!(reopened.get(wal_id).unwrap().is_some(), "valid WAL entry must survive truncated crash tail");
     let hit = reopened.peek("daily", "Kenji Ginza lunch", &wal_v, t0 + 22_500.0, false).unwrap();
     assert!(hit.items.iter().any(|x| x.id == wal_id));

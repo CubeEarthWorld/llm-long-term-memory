@@ -1,39 +1,14 @@
-# Secrets & local config — NEVER commit API keys or tokens.
+# Rust build artifacts
+/target/
+
+# Secrets & local config
 .env
-secrets/
 
-# Generated data & caches
-# data/ holds runtime artifacts only (the built-in seed scenario lives in bench/src/seed.rs).
-data/seed.csv
-data/*.db
-data/*.db-*
-data/*.log
-data/*.json
-data/snapshots/
-model/
-target/
-*.db
-*.sqlite
-*.sqlite3
-
-# OS-generated files
+# OS & editor files
 .DS_Store
 Thumbs.db
-
-# IDE / editor settings
 .idea/
 .vscode/
 *.swp
 *~
-
-# Log files
 *.log
-
-# Benchmark artefacts (regenerate: ltm bench cache; ltm bench sweep)
-bench/embeddings*.bin
-bench/results/
-bench/generality_*.json
-bench/supersede_result*.json
-
-# Prompts the Claude provider could not answer yet (answer them, then they move to the cache)
-*.pending.json
