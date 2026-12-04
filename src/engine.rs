@@ -607,7 +607,7 @@ impl DenseStats {
         }
         let c = cos.min(1.0);
         if !self.adaptive_bg {
-            return ((c - self.eff_bg) / (1.0 - self.eff_bg).max(0.10)).clamp(0.0, 1.0);
+            return (((c - self.eff_bg) / (1.0 - self.eff_bg).max(0.10)) * 1.55).clamp(0.0, 1.0);
         }
         let margin = c - self.eff_bg;
         let z = margin / self.sigma_bg;
