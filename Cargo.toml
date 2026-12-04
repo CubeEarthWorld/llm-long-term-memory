@@ -1,11 +1,11 @@
 [package]
 name = "llm-one-memory"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "LLM One Memory: formally verified, O(1) cold-open, dual-process Int8 hybrid memory engine for LLMs."
 license = "MIT"
-repository = "https://github.com/CubeEarthWorld/llm-long-term-memory"
+repository = "https://github.com/CubeEarthWorld/llm-one-memory"
 readme = "README.md"
 exclude = ["formal/"]
 
@@ -14,12 +14,6 @@ name = "llm_one_memory"
 
 [dependencies]
 serde_json = { version = "1.0", features = ["preserve_order", "float_roundtrip"] }
-
-[features]
-# Bundled O(1) cold-open sectioned binary snapshot + CRC32 WAL store (pure Rust stdlib).
-# Disable (`default-features = false`) for wasm32 or bring-your-own-database hosts.
-default = ["store"]
-store = []
 
 [profile.release]
 lto = "thin"

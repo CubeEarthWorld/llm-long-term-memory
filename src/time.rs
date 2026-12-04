@@ -13,6 +13,9 @@ pub fn parse_utc_offset_secs(tz: &str) -> i64 {
         _ => return 0,
     };
     let rest = &raw[1..];
+    if !rest.is_ascii() {
+        return 0;
+    }
     let (h_str, m_str) = if let Some((h, m)) = rest.split_once(':') {
         (h, m)
     } else if rest.len() >= 3 {

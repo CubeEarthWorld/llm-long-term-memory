@@ -26,138 +26,53 @@ pub fn fnv1a_64(bytes: &[u8]) -> u64 {
     h
 }
 
-/// Token class weight encoded cleanly in a `u8` tag (zero allocation):
-/// - `0`: mixed hiragana boundary bigram (e.g. `時の`, `入れ` — low weight `0.30` to prevent particle intrusions)
-/// - `1`: standard content token (ASCII word, kanji+kanji, katakana+katakana — weight `1.0`)
-/// - `2`: rare identifier/code token (digits, `_`/`-`/`::`, CamelCase — weight `1.60`)
-const TOK_MIXED: u8 = 0;
-const TOK_CONTENT: u8 = 1;
-const TOK_RARE: u8 = 2;
-
-#[inline]
-fn token_weight(kind: u8) -> f64 {
-    match kind {
-        TOK_RARE => 1.60,
-        TOK_CONTENT => 1.0,
-        _ => 0.30,
-    }
-}
-
-/// Zero-String-allocation stack tokenizer emitting 64-bit FNV-1a term hashes + token class tag.
-/// Handles ASCII identifiers/numbers/versions, English stopword filtering, and script-aware CJK bigrams.
-pub fn tokenize_hashes(text: &str, out: &mut Vec<(u64, u8)>) {
+/// Zero-String-allocation language-agnostic Unicode tokenizer emitting 64-bit FNV-1a term hashes.
+/// Emits lowercased overlapping 2-char bigrams over contiguous alphanumeric runs (1-char hash for
+/// single-character runs). No stopword lists, no script-specific filters, no length/case weighting.
+pub fn tokenize_hashes(text: &str, out: &mut Vec<u64>) {
     out.clear();
-    let mut ascii_buf = [0u8; 64];
-    let mut alen = 0usize;
-    let mut has_upper = false;
-    let mut has_digit = false;
-    let mut has_sep = false;
+    let mut prev: Option<char> = None;
+    let mut emitted_pair = false;
 
-    let flush_ascii = |buf: &[u8; 64], len: &mut usize, hu: &mut bool, hd: &mut bool, hs: &mut bool, out: &mut Vec<(u64, u8)>| {
-        if *len >= 2 {
-            let slice = &buf[..*len];
-            if !is_stopword(slice) {
-                let kind = if *hd || *hs || (*hu && *len >= 3) { TOK_RARE } else { TOK_CONTENT };
-                out.push((fnv1a_64(slice), kind));
-            }
+    let flush_single = |prev: &mut Option<char>, emitted: &mut bool, out: &mut Vec<u64>| {
+        if let Some(p) = *prev
+            && !*emitted
+        {
+            let mut b = [0u8; 4];
+            let l = p.encode_utf8(&mut b).len();
+            out.push(fnv1a_64(&b[..l]));
         }
-        *len = 0;
-        *hu = false;
-        *hd = false;
-        *hs = false;
+        *prev = None;
+        *emitted = false;
     };
 
-    let mut prev_cjk: Option<char> = None;
-    for c in text.chars() {
-        if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':') {
-            prev_cjk = None;
-            if c.is_ascii_uppercase() {
-                has_upper = true;
-            } else if c.is_ascii_digit() {
-                has_digit = true;
-            } else if matches!(c, '_' | '-' | '.' | '/' | ':') {
-                has_sep = true;
-            }
-            if alen < ascii_buf.len() {
-                ascii_buf[alen] = c.to_ascii_lowercase() as u8;
-                alen += 1;
-            }
-        } else {
-            flush_ascii(&ascii_buf, &mut alen, &mut has_upper, &mut has_digit, &mut has_sep, out);
-            if is_cjk(c) {
-                if let Some(p) = prev_cjk
-                    && !(is_hiragana(p) && is_hiragana(c))
-                {
+    for raw in text.chars() {
+        if raw.is_alphanumeric() {
+            for c in raw.to_lowercase() {
+                if let Some(p) = prev {
                     let mut b = [0u8; 8];
                     let l1 = p.encode_utf8(&mut b[..4]).len();
                     let l2 = c.encode_utf8(&mut b[l1..l1 + 4]).len();
-                    let kind = if is_hiragana(p) || is_hiragana(c) { TOK_MIXED } else { TOK_CONTENT };
-                    out.push((fnv1a_64(&b[..l1 + l2]), kind));
+                    out.push(fnv1a_64(&b[..l1 + l2]));
+                    emitted_pair = true;
                 }
-                prev_cjk = Some(c);
-            } else {
-                prev_cjk = None;
+                prev = Some(c);
             }
+        } else {
+            flush_single(&mut prev, &mut emitted_pair, out);
         }
     }
-    flush_ascii(&ascii_buf, &mut alen, &mut has_upper, &mut has_digit, &mut has_sep, out);
+    flush_single(&mut prev, &mut emitted_pair, out);
 }
 
-#[inline]
-fn is_hiragana(c: char) -> bool {
-    matches!(c as u32, 0x3040..=0x309F)
-}
-
-#[inline]
-fn is_cjk(c: char) -> bool {
-    matches!(c as u32,
-        0x3040..=0x309F | 0x30A0..=0x30FF | 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xAC00..=0xD7AF
-    )
-}
-
-#[inline]
-fn is_stopword(w: &[u8]) -> bool {
-    matches!(
-        w,
-        b"the" | b"and" | b"for" | b"that" | b"this" | b"with" | b"from" | b"have" | b"has"
-            | b"was" | b"were" | b"are" | b"been" | b"being" | b"not" | b"but" | b"you" | b"your"
-            | b"she" | b"her" | b"his" | b"him" | b"they" | b"them" | b"their" | b"our" | b"out"
-            | b"what" | b"when" | b"where" | b"which" | b"who" | b"how" | b"why" | b"did" | b"does"
-            | b"will" | b"would" | b"could" | b"should" | b"can" | b"about" | b"into" | b"over"
-            | b"just" | b"like" | b"some" | b"than" | b"then" | b"there" | b"here" | b"very"
-            | b"also" | b"all" | b"any" | b"one" | b"two" | b"its" | b"yes" | b"hey" | b"wow"
-    )
-}
-
-/// Extracts salient structural entities (identifiers, CamelCase, versions, katakana/kanji nouns).
-pub fn extract_entities(text: &str, explicit: &[String]) -> Vec<String> {
+/// Normalizes and deduplicates caller-supplied explicit entities (zero text-heuristic guessing).
+pub fn normalize_entities(explicit: &[String]) -> Vec<String> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
     for e in explicit {
         let t = e.trim();
-        if !t.is_empty() && seen.insert(t.to_ascii_lowercase()) {
+        if !t.is_empty() && seen.insert(t.to_lowercase()) {
             out.push(t.to_owned());
-        }
-    }
-    for word in text.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '。' | '、' | '「' | '」' | '（' | '）')) {
-        let w = word.trim_matches(|c: char| matches!(c, '.' | ':' | '?' | '!' | '`' | '*'));
-        if w.len() < 3 || w.len() > 48 {
-            continue;
-        }
-        let has_id_shape = w.contains('_')
-            || w.contains("::")
-            || (w.contains('-') && w.chars().any(|c| c.is_ascii_digit()))
-            || (w.contains('.') && w.chars().any(|c| c.is_ascii_digit()))
-            || (w.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-                && w.chars().skip(1).any(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
-        if has_id_shape {
-            let key = w.to_ascii_lowercase();
-            if !is_stopword(key.as_bytes()) && seen.insert(key) {
-                out.push(w.to_owned());
-                if out.len() >= 16 {
-                    break;
-                }
-            }
         }
     }
     out
@@ -165,13 +80,23 @@ pub fn extract_entities(text: &str, explicit: &[String]) -> Vec<String> {
 
 #[inline]
 pub fn hash_entity(e: &str) -> u64 {
-    let mut buf = [0u8; 64];
+    let mut h = 0xcbf29ce484222325u64;
     let mut n = 0usize;
-    for b in e.trim().bytes().take(64) {
-        buf[n] = b.to_ascii_lowercase();
-        n += 1;
+    for c in e.trim().chars() {
+        for lc in c.to_lowercase() {
+            let mut b = [0u8; 4];
+            let l = lc.encode_utf8(&mut b).len();
+            if n + l > 64 {
+                return h;
+            }
+            for &byte in &b[..l] {
+                h ^= u64::from(byte);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            n += l;
+        }
     }
-    fnv1a_64(&buf[..n])
+    h
 }
 
 /// Mutable in-memory hybrid BM25 + 1-hop Entity Graph index.
@@ -186,36 +111,25 @@ pub struct HybridIndex {
 }
 
 impl HybridIndex {
-    pub fn with_capacity(n: usize) -> Self {
-        Self {
-            postings: HashMap::with_capacity(n * 4),
-            doc_terms: HashMap::with_capacity(n),
-            doc_len: HashMap::with_capacity(n),
-            total_len: 0,
-            ent_to_ids: HashMap::with_capacity(n),
-            id_to_ents: HashMap::with_capacity(n),
-        }
-    }
-
     pub fn add(&mut self, id: u64, text: &str, entities: &[String]) {
         self.remove(id);
         let mut buf = Vec::with_capacity(64);
         self.add_fresh_with_buf(id, text, entities, &mut buf);
     }
 
-    pub fn add_fresh_with_buf(&mut self, id: u64, text: &str, entities: &[String], tok_buf: &mut Vec<(u64, u8)>) {
+    pub fn add_fresh_with_buf(&mut self, id: u64, text: &str, entities: &[String], tok_buf: &mut Vec<u64>) {
         tokenize_hashes(text, tok_buf);
         let len = tok_buf.len() as u32;
         self.total_len += u64::from(len);
         self.doc_len.insert(id, len);
         if !tok_buf.is_empty() {
-            tok_buf.sort_unstable_by_key(|&(h, _)| h);
+            tok_buf.sort_unstable();
             let mut uniq = Vec::with_capacity(tok_buf.len());
             let mut i = 0;
             while i < tok_buf.len() {
-                let h = tok_buf[i].0;
+                let h = tok_buf[i];
                 let mut j = i + 1;
-                while j < tok_buf.len() && tok_buf[j].0 == h {
+                while j < tok_buf.len() && tok_buf[j] == h {
                     j += 1;
                 }
                 let tf = (j - i).min(u16::MAX as usize) as u16;
@@ -262,45 +176,43 @@ impl HybridIndex {
         }
     }
 
-    /// Returns calibrated BM25 scores in `(0, 1]` keyed by trace ID.
-    /// Applies saturation (`raw / (raw + BM25_SAT_K)`) AND query-coverage damping (except rare IDs)
-    /// so matching 1 incidental word ("ルール") in an unrelated sentence never causes intrusion.
-    pub fn search_bm25(&self, query: &str) -> HashMap<u64, f64> {
-        let n = self.doc_len.len() as f64;
-        if n == 0.0 {
+    /// Returns calibrated BM25 scores in `(0, 1]` keyed by trace ID, using
+    /// `max(self.doc_len.len(), min_corpus_n)` for IDF so small WAL overlays
+    /// compute accurate rarity against the full snapshot corpus size.
+    pub fn search_bm25_with_corpus_n(&self, query: &str, min_corpus_n: usize) -> HashMap<u64, f64> {
+        let local_n = self.doc_len.len() as f64;
+        if local_n == 0.0 {
             return HashMap::new();
         }
+        let n = (self.doc_len.len().max(min_corpus_n)) as f64;
         let mut qtoks = Vec::with_capacity(32);
         tokenize_hashes(query, &mut qtoks);
         if qtoks.is_empty() {
             return HashMap::new();
         }
-        let avgdl = (self.total_len as f64 / n).max(1.0);
-        // (raw_bm25, matched_q_weight, has_rare_hit)
-        let mut raw: HashMap<u64, (f64, f64, bool)> = HashMap::new();
+        let avgdl = (self.total_len as f64 / local_n).max(1.0);
+        // (raw_bm25, matched_unique_query_tokens)
+        let mut raw: HashMap<u64, (f64, u32)> = HashMap::new();
         let mut seen = HashSet::new();
-        let mut total_q_w = 0.0f64;
-        for (h, kind) in qtoks {
+        let mut total_q = 0u32;
+        for h in qtoks {
             if !seen.insert(h) {
                 continue;
             }
-            let boost = token_weight(kind);
-            total_q_w += boost;
+            total_q += 1;
             let Some(list) = self.postings.get(&h) else { continue };
             let df = list.len() as f64;
             let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.0);
-            let is_rare = kind == TOK_RARE;
             for &(doc, tf_u16) in list {
                 let tf = f64::from(tf_u16);
                 let dl = f64::from(*self.doc_len.get(&doc).unwrap_or(&1));
-                let s = idf * boost * (tf * (K1 + 1.0)) / (tf + K1 * (1.0 - B + B * dl / avgdl));
-                let e = raw.entry(doc).or_insert((0.0, 0.0, false));
+                let s = idf * (tf * (K1 + 1.0)) / (tf + K1 * (1.0 - B + B * dl / avgdl));
+                let e = raw.entry(doc).or_insert((0.0, 0));
                 e.0 += s;
-                e.1 += boost;
-                e.2 |= is_rare;
+                e.1 += 1;
             }
         }
-        finalize_bm25(raw, total_q_w)
+        finalize_bm25(raw, total_q)
     }
 
     /// 1-hop entity spreading activation in `[0, 1]` from query entities + strong seeds.
@@ -334,26 +246,20 @@ impl HybridIndex {
         }
         saturate_map(raw, 0.0, GRAPH_SAT_K)
     }
-
-    pub fn approx_ram_bytes(&self) -> usize {
-        let p: usize = self.postings.values().map(|v| v.len() * 12 + 32).sum();
-        let d: usize = self.doc_terms.values().map(|v| v.len() * 8 + 32).sum();
-        let e: usize = self.ent_to_ids.values().map(|v| v.len() * 8 + 32).sum();
-        p + d + e + self.doc_len.len() * 24
-    }
 }
 
-/// Saturating BM25 with query-coverage damping (rare identifier hits bypass coverage penalty).
+/// Saturating BM25 with uniform query-coverage damping (capped effective query length so
+/// multi-clause natural-language questions are not over-damped while short small talk stays quiet).
 #[inline]
-fn finalize_bm25<K: Eq + std::hash::Hash>(raw: HashMap<K, (f64, f64, bool)>, total_q_w: f64) -> HashMap<K, f64> {
-    let denom_q = total_q_w.max(1.0);
+fn finalize_bm25<K: Eq + std::hash::Hash>(raw: HashMap<K, (f64, u32)>, total_q: u32) -> HashMap<K, f64> {
+    let denom_q = f64::from(total_q.max(1)).min(18.0);
     let mut out = HashMap::with_capacity(raw.len());
-    for (k, (score, matched_w, has_rare)) in raw {
+    for (k, (score, matched)) in raw {
         if !score.is_finite() || score < BM25_MIN_RAW {
             continue;
         }
         let sat = (score / (score + BM25_SAT_K)).clamp(0.0, 1.0);
-        let cov_factor = if has_rare { 1.0 } else { (matched_w / (denom_q * 0.45)).clamp(0.0, 1.0) };
+        let cov_factor = (f64::from(matched) / (denom_q * 0.35)).clamp(0.0, 1.0);
         let val = (sat * cov_factor).clamp(0.0, 1.0);
         if val > 0.0 {
             out.insert(k, val);
@@ -420,12 +326,12 @@ impl FlatCsrIndex {
             doc_lens.push(dl);
             total_len += u64::from(dl);
             if !tok_buf.is_empty() {
-                tok_buf.sort_unstable_by_key(|&(h, _)| h);
+                tok_buf.sort_unstable();
                 let mut i = 0;
                 while i < tok_buf.len() {
-                    let h = tok_buf[i].0;
+                    let h = tok_buf[i];
                     let mut j = i + 1;
-                    while j < tok_buf.len() && tok_buf[j].0 == h {
+                    while j < tok_buf.len() && tok_buf[j] == h {
                         j += 1;
                     }
                     let tf = (j - i).min(u16::MAX as usize) as u16;
@@ -501,36 +407,33 @@ impl FlatCsrIndex {
             return HashMap::new();
         }
         let avgdl = (self.total_len as f64 / n).max(1.0);
-        let mut raw: HashMap<u32, (f64, f64, bool)> = HashMap::new();
+        let mut raw: HashMap<u32, (f64, u32)> = HashMap::new();
         let mut seen = HashSet::new();
-        let mut total_q_w = 0.0f64;
-        for (h, kind) in qtoks {
+        let mut total_q = 0u32;
+        for h in qtoks {
             if !seen.insert(h) {
                 continue;
             }
-            let boost = token_weight(kind);
-            total_q_w += boost;
+            total_q += 1;
             let Ok(idx) = self.term_hashes.binary_search(&h) else { continue };
             let start = self.term_offsets[idx] as usize;
             let end = self.term_offsets[idx + 1] as usize;
             let df = (end - start) as f64;
             let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.0);
-            let is_rare = kind == TOK_RARE;
             for p in start..end {
                 let slot = self.post_slots[p];
-                if !alive.get(slot as usize).copied().unwrap_or(false) {
+                if !alive.is_empty() && !alive.get(slot as usize).copied().unwrap_or(false) {
                     continue;
                 }
                 let tf = f64::from(self.post_tfs[p]);
                 let dl = f64::from(*self.doc_lens.get(slot as usize).unwrap_or(&1)).max(1.0);
-                let s = idf * boost * (tf * (K1 + 1.0)) / (tf + K1 * (1.0 - B + B * dl / avgdl));
-                let e = raw.entry(slot).or_insert((0.0, 0.0, false));
+                let s = idf * (tf * (K1 + 1.0)) / (tf + K1 * (1.0 - B + B * dl / avgdl));
+                let e = raw.entry(slot).or_insert((0.0, 0));
                 e.0 += s;
-                e.1 += boost;
-                e.2 |= is_rare;
+                e.1 += 1;
             }
         }
-        finalize_bm25(raw, total_q_w)
+        finalize_bm25(raw, total_q)
     }
 
     /// 1-hop entity spreading activation directly on flat CSR arrays.
@@ -546,7 +449,7 @@ impl FlatCsrIndex {
                 let end = self.ent_offsets[idx + 1] as usize;
                 let w = 1.0 / (1.0 + ((end - s) as f64).ln());
                 for &slot in &self.ent_slots[s..end] {
-                    if alive.get(slot as usize).copied().unwrap_or(false) {
+                    if alive.is_empty() || alive.get(slot as usize).copied().unwrap_or(false) {
                         *raw.entry(slot).or_insert(0.0) += w;
                     }
                 }
@@ -564,7 +467,7 @@ impl FlatCsrIndex {
                     let end = self.ent_offsets[idx + 1] as usize;
                     let w = 0.5 * act / (1.0 + ((end - s) as f64).ln());
                     for &slot in &self.ent_slots[s..end] {
-                        if slot != seed && alive.get(slot as usize).copied().unwrap_or(false) {
+                        if slot != seed && (alive.is_empty() || alive.get(slot as usize).copied().unwrap_or(false)) {
                             *raw.entry(slot).or_insert(0.0) += w;
                         }
                     }
@@ -603,7 +506,13 @@ impl FlatCsrIndex {
         let n_ents = read_u32(r)? as usize;
         let n_eslots = read_u32(r)? as usize;
         let n_sents = read_u32(r)? as usize;
-        if doc_count > 10_000_000 || n_posts > 200_000_000 || n_eslots > 200_000_000 {
+        if doc_count > 10_000_000
+            || n_terms > 50_000_000
+            || n_posts > 200_000_000
+            || n_ents > 50_000_000
+            || n_eslots > 200_000_000
+            || n_sents > 200_000_000
+        {
             return Err("CSR index size exceeds safety bounds".into());
         }
         let doc_lens = read_u16_vec(r, doc_count as usize)?;
@@ -616,6 +525,24 @@ impl FlatCsrIndex {
         let ent_slots = read_u32_vec(r, n_eslots)?;
         let slot_ent_offsets = read_u32_vec(r, doc_count as usize + 1)?;
         let slot_ents = read_u64_vec(r, n_sents)?;
+        let check_offsets = |offs: &[u32], limit: usize| -> Result<(), String> {
+            let lim = limit as u32;
+            for w in offs.windows(2) {
+                if w[0] > w[1] || w[1] > lim {
+                    return Err("corrupt CSR offset table".into());
+                }
+            }
+            if offs.first().is_some_and(|&v| v > lim) {
+                return Err("corrupt CSR offset table".into());
+            }
+            Ok(())
+        };
+        check_offsets(&term_offsets, n_posts)?;
+        check_offsets(&ent_offsets, n_eslots)?;
+        check_offsets(&slot_ent_offsets, n_sents)?;
+        if post_slots.iter().any(|&s| s >= doc_count) || ent_slots.iter().any(|&s| s >= doc_count) {
+            return Err("corrupt CSR slot index out of bounds".into());
+        }
         Ok(Self {
             doc_count,
             total_len,

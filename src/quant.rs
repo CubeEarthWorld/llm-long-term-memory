@@ -58,18 +58,30 @@ impl QuantVec {
 
     #[inline]
     pub fn dot(&self, other: &Self) -> f64 {
-        if self.data.len() != other.data.len() || self.data.is_empty() {
+        if self.data.is_empty() || other.data.is_empty() {
             return 0.0;
         }
-        let s = dot_i8_i32(&self.data, &other.data);
-        (f64::from(s) * f64::from(self.scale) * f64::from(other.scale)).clamp(-1.0, 1.0)
+        if self.data.len() == other.data.len() {
+            let s = dot_i8_i32(&self.data, &other.data);
+            return (f64::from(s) * f64::from(self.scale) * f64::from(other.scale)).clamp(-1.0, 1.0);
+        }
+        // Matryoshka / cross-dimension prefix cosine similarity (renormalized over shared prefix)
+        let common = self.data.len().min(other.data.len());
+        let a = &self.data[..common];
+        let b = &other.data[..common];
+        let denom = f64::from(norm_i8(a)) * f64::from(norm_i8(b));
+        if denom <= 1e-12 {
+            return 0.0;
+        }
+        (f64::from(dot_i8_i32(a, b)) / denom).clamp(-1.0, 1.0)
     }
 }
 
 /// Chooses L2/L3-hot head dimension (25% of `dim`, aligned to 32 bytes for AVX2).
+/// For `dim < 128`, keeps the entire vector in `head` so `head_dim > 0` holds for ALL `dim >= 1`.
 #[inline]
 pub fn choose_head_dim(dim: usize) -> usize {
-    if dim >= 64 { (dim / 4) & !31 } else { dim }
+    if dim >= 128 { (dim / 4) & !31 } else { dim }
 }
 
 /// Pure 32-lane unrolled `i32` dot product (Why3-verified overflow-free for `dim <= 16_384`).
@@ -120,36 +132,27 @@ pub struct FlatInt8Slab {
 }
 
 impl FlatInt8Slab {
-    pub fn with_capacity(n: usize, dim: usize) -> Self {
-        let head_dim = choose_head_dim(dim);
-        let tail_dim = dim.saturating_sub(head_dim);
-        Self {
-            dim,
-            head_dim,
-            tail_dim,
-            head_data: Vec::with_capacity(n * head_dim),
-            tail_data: Vec::with_capacity(n * tail_dim),
-            tail_norms: Vec::with_capacity(n),
-            scales: Vec::with_capacity(n),
-            ids: Vec::with_capacity(n),
-            pos: HashMap::with_capacity(n),
-        }
-    }
-
     pub fn insert(&mut self, id: u64, q: &QuantVec) {
         if q.data.is_empty() {
             return;
         }
         if self.dim == 0 {
-            self.dim = q.data.len();
+            self.dim = q.data.len().min(MAX_VEC_DIM);
             self.head_dim = choose_head_dim(self.dim);
             self.tail_dim = self.dim - self.head_dim;
         }
-        if q.data.len() != self.dim {
-            return;
-        }
-        let head = &q.data[..self.head_dim];
-        let tail = &q.data[self.head_dim..];
+        // Handle arbitrary / mixed dimensions cleanly by resizing (truncating or zero-padding) to slab dim
+        let mut owned_buf = Vec::new();
+        let data: &[i8] = if q.data.len() == self.dim {
+            &q.data
+        } else {
+            owned_buf.resize(self.dim, 0);
+            let n = self.dim.min(q.data.len());
+            owned_buf[..n].copy_from_slice(&q.data[..n]);
+            &owned_buf
+        };
+        let head = &data[..self.head_dim];
+        let tail = &data[self.head_dim..];
         let tnorm = norm_i8(tail);
         if let Some(&p) = self.pos.get(&id) {
             self.scales[p] = q.scale;
@@ -222,86 +225,6 @@ impl FlatInt8Slab {
         (f64::from(sum) * f64::from(self.scales[slot]) * f64::from(q.scale)).clamp(-1.0, 1.0)
     }
 
-    #[inline]
-    pub fn dot_id(&self, id: u64, q: &QuantVec) -> f64 {
-        match self.pos.get(&id) {
-            Some(&slot) => self.dot_at(slot, q),
-            None => 0.0,
-        }
-    }
-
-    #[inline]
-    pub fn dot_ids(&self, a: u64, b: u64) -> f64 {
-        let (Some(&pa), Some(&pb)) = (self.pos.get(&a), self.pos.get(&b)) else { return 0.0 };
-        let hsa = pa * self.head_dim;
-        let hsb = pb * self.head_dim;
-        let mut sum = dot_i8_i32(&self.head_data[hsa..hsa + self.head_dim], &self.head_data[hsb..hsb + self.head_dim]);
-        if self.tail_dim > 0 {
-            let tsa = pa * self.tail_dim;
-            let tsb = pb * self.tail_dim;
-            sum += dot_i8_i32(&self.tail_data[tsa..tsa + self.tail_dim], &self.tail_data[tsb..tsb + self.tail_dim]);
-        }
-        (f64::from(sum) * f64::from(self.scales[pa]) * f64::from(self.scales[pb])).clamp(-1.0, 1.0)
-    }
-
-    /// Exact Top-K dense scan with Cauchy-Schwarz Head/Tail early-exit + hoisted `q.scale`.
-    pub fn top_k_exact(&self, q: &QuantVec, k: usize) -> Vec<(u64, f64)> {
-        let n = self.ids.len();
-        if n == 0 || self.dim == 0 || k == 0 || q.data.len() != self.dim {
-            return Vec::new();
-        }
-        let k = k.min(64).min(n);
-        let q_head = &q.data[..self.head_dim];
-        let q_tail = &q.data[self.head_dim..];
-        let q_tail_norm = norm_i8(q_tail);
-        let has_tail = self.tail_dim > 0;
-
-        let mut buf = [(0u64, f32::NEG_INFINITY); 64];
-        let mut len = 0usize;
-        let mut min_idx = 0usize;
-        let mut min_val = f32::NEG_INFINITY;
-
-        for slot in 0..n {
-            let hs = slot * self.head_dim;
-            let hdot = dot_i8_i32(&self.head_data[hs..hs + self.head_dim], q_head) as f32;
-            let sv = self.scales[slot];
-            let unscaled = if has_tail {
-                if len == k && (hdot + self.tail_norms[slot] * q_tail_norm) * sv <= min_val {
-                    continue;
-                }
-                let ts = slot * self.tail_dim;
-                let tdot = dot_i8_i32(&self.tail_data[ts..ts + self.tail_dim], q_tail) as f32;
-                (hdot + tdot) * sv
-            } else {
-                hdot * sv
-            };
-            if len < k {
-                buf[len] = (self.ids[slot], unscaled);
-                len += 1;
-                if len == k {
-                    let (mi, mv) = find_min(&buf[..k]);
-                    min_idx = mi;
-                    min_val = mv;
-                }
-            } else if unscaled > min_val {
-                buf[min_idx] = (self.ids[slot], unscaled);
-                let (mi, mv) = find_min(&buf[..k]);
-                min_idx = mi;
-                min_val = mv;
-            }
-        }
-        let sq = f64::from(q.scale);
-        let mut out: Vec<(u64, f64)> = buf[..len]
-            .iter()
-            .filter_map(|&(id, u)| {
-                let cos = f64::from(u) * sq;
-                cos.is_finite().then_some((id, cos.clamp(-1.0, 1.0)))
-            })
-            .collect();
-        out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-        out
-    }
-
     pub fn get_quant(&self, id: u64) -> Option<QuantVec> {
         let &p = self.pos.get(&id)?;
         let hs = p * self.head_dim;
@@ -312,15 +235,6 @@ impl FlatInt8Slab {
             data.extend_from_slice(&self.tail_data[ts..ts + self.tail_dim]);
         }
         Some(QuantVec { scale: self.scales[p], data })
-    }
-
-    pub fn approx_ram_bytes(&self) -> usize {
-        self.head_data.len()
-            + self.tail_data.len()
-            + self.tail_norms.len() * 4
-            + self.scales.len() * 4
-            + self.ids.len() * 8
-            + self.pos.len() * 24
     }
 }
 

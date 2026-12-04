@@ -11,7 +11,7 @@
 //!   guard & exact `undo()`/`undo_all()`.
 
 use crate::dream::{DreamAction, DreamDecision, DreamMember, DreamRequest};
-use crate::index::{HybridIndex, extract_entities, fnv1a_64};
+use crate::index::{fnv1a_64, normalize_entities};
 use crate::quant::{FlatInt8Slab, QuantVec};
 use crate::time::fmt_local;
 use std::collections::{HashMap, HashSet};
@@ -127,21 +127,22 @@ pub fn can_supersede(new_rank: u8, old_rank: u8) -> bool {
 }
 
 /// Pluggable domain policy for unconscious salience, update detection, and perspective gating.
+/// Defaults are completely language- and text-agnostic (no keyword lists, no length heuristics).
 pub trait MemoryPolicy: Send + Sync {
     fn accept_perspective(&self, _perspective: Perspective) -> bool {
         true
     }
 
-    fn salience(&self, text: &str, perspective: Perspective, entities: &[String]) -> f64 {
-        default_salience(text, perspective, entities)
+    fn salience(&self, _text: &str, _perspective: Perspective, _entities: &[String]) -> f64 {
+        0.5
     }
 
-    fn is_update(&self, text: &str) -> bool {
-        default_is_update(text)
+    fn is_update(&self, _text: &str) -> bool {
+        false
     }
 }
 
-/// Built-in zero-dependency Japanese + English heuristic policy.
+/// Language-agnostic default policy (no keyword, function-word, or length classification).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DefaultPolicy;
 
@@ -174,7 +175,6 @@ pub struct Config {
     pub w_dense: f64,
     pub w_lexical: f64,
     pub w_graph: f64,
-    pub cross_ns_weight: f64,
     pub theta_supersede: f64,
     pub theta_supersede_entity: f64,
     pub conflict_damp: f64,
@@ -198,7 +198,6 @@ pub struct Config {
     pub budget_chars: usize,
     /// WAL delta entries before `MemoryStore` auto-compacts into the flat snapshot.
     pub wal_compact_threshold: usize,
-    pub ns_quotas: HashMap<String, usize>,
 }
 
 impl Default for Config {
@@ -220,7 +219,6 @@ impl Default for Config {
             w_dense: 0.60,
             w_lexical: 0.30,
             w_graph: 0.10,
-            cross_ns_weight: 0.70,
             theta_supersede: 0.66,
             theta_supersede_entity: 0.56,
             conflict_damp: 0.35,
@@ -239,11 +237,10 @@ impl Default for Config {
             perspective_weights: [0.85, 0.90, 0.92, 1.00],
             mmr_lambda: 0.08,
             min_score: 0.22,
-            relative_score: 0.45,
+            relative_score: 0.38,
             text_max: 512,
             budget_chars: 2048,
             wal_compact_threshold: 256,
-            ns_quotas: HashMap::new(),
         }
     }
 }
@@ -278,11 +275,12 @@ impl Config {
             "forget_below_r": self.forget_below_r,
             "explicit_decay_evict_r": self.explicit_decay_evict_r,
             "cosine_floor": self.cosine_floor,
+            "min_dense_margin": self.min_dense_margin,
+            "min_dense_z": self.min_dense_z,
             "alpha": self.alpha,
             "w_dense": self.w_dense,
             "w_lexical": self.w_lexical,
             "w_graph": self.w_graph,
-            "cross_ns_weight": self.cross_ns_weight,
             "theta_supersede": self.theta_supersede,
             "theta_supersede_entity": self.theta_supersede_entity,
             "conflict_damp": self.conflict_damp,
@@ -305,7 +303,6 @@ impl Config {
             "text_max": self.text_max,
             "budget_chars": self.budget_chars,
             "wal_compact_threshold": self.wal_compact_threshold,
-            "ns_quotas": self.ns_quotas,
         });
         serde_json::to_string_pretty(&val).map_err(|e| e.to_string())
     }
@@ -345,7 +342,6 @@ impl Config {
         get_f("w_dense", &mut cfg.w_dense)?;
         get_f("w_lexical", &mut cfg.w_lexical)?;
         get_f("w_graph", &mut cfg.w_graph)?;
-        get_f("cross_ns_weight", &mut cfg.cross_ns_weight)?;
         get_f("theta_supersede", &mut cfg.theta_supersede)?;
         get_f("theta_supersede_entity", &mut cfg.theta_supersede_entity)?;
         get_f("conflict_damp", &mut cfg.conflict_damp)?;
@@ -384,13 +380,6 @@ impl Config {
                 cfg.perspective_weights[i] = item.as_f64().ok_or("perspective_weights entries must be number")?;
             }
         }
-        if let Some(q) = obj.get("ns_quotas") {
-            let qo = q.as_object().ok_or("ns_quotas must be an object")?;
-            for (k, val) in qo {
-                let n = val.as_u64().ok_or_else(|| format!("ns_quotas.{k} must be an integer"))? as usize;
-                cfg.ns_quotas.insert(k.clone(), n);
-            }
-        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -417,7 +406,6 @@ impl Config {
             self.w_dense,
             self.w_lexical,
             self.w_graph,
-            self.cross_ns_weight,
             self.theta_supersede,
             self.theta_supersede_entity,
             self.conflict_damp,
@@ -445,14 +433,17 @@ impl Config {
         if !(0.0..1.0).contains(&self.min_dense_margin) || self.min_dense_z < 0.0 {
             return Err("min_dense_margin must be in [0, 1) and min_dense_z >= 0".into());
         }
-        if !(0.0..=1.0).contains(&self.alpha) || !(0.0..=1.0).contains(&self.cross_ns_weight) {
-            return Err("alpha and cross_ns_weight must be in [0, 1]".into());
+        if !(0.0..=1.0).contains(&self.alpha) {
+            return Err("alpha must be in [0, 1]".into());
         }
         if !(0.0..1.0).contains(&self.forget_below_r) || !(0.0..=1.0).contains(&self.explicit_decay_evict_r) {
             return Err("decay thresholds must be in [0, 1)".into());
         }
         if self.max_stability < 1.0 || self.initial_stability <= 0.0 || self.initial_stability > self.max_stability {
             return Err("invalid stability bounds".into());
+        }
+        if self.spacing_gain < 0.0 || self.grace_period < 0.0 {
+            return Err("spacing_gain and grace_period must be non-negative".into());
         }
         if self.thought_affect_max_stability < 1.0 || self.thought_affect_max_stability > self.max_stability {
             return Err("thought_affect_max_stability must be in [1.0, max_stability]".into());
@@ -479,10 +470,6 @@ impl Config {
         if !(0.0..=0.45).contains(&self.conflict_damp) {
             return Err("conflict_damp must be in [0, 0.45]".into());
         }
-        let quota_sum: usize = self.ns_quotas.values().sum();
-        if quota_sum > self.capacity {
-            return Err(format!("sum of namespace quotas ({quota_sum}) exceeds capacity ({})", self.capacity));
-        }
         Ok(())
     }
 }
@@ -491,7 +478,6 @@ impl Config {
 #[derive(Clone, Debug)]
 pub struct Trace {
     pub id: u64,
-    pub namespace: String,
     pub text: String,
     pub perspective: Perspective,
     pub encoding: EncodingMode,
@@ -516,7 +502,6 @@ pub enum ObserveOutcome {
 #[derive(Clone, Debug)]
 pub struct Recalled {
     pub id: u64,
-    pub namespace: String,
     pub perspective: Perspective,
     pub encoding: EncodingMode,
     pub kind: MemoryKind,
@@ -553,12 +538,6 @@ pub struct ConsolidationReport {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Exposure {
-    activation: f64,
-    retrievability: f64,
-}
-
 /// Calibrated background cosine distribution for Signal-to-Noise Contrastive Activation.
 /// Prevents anisotropic dense embeddings from inflating off-topic noise to 1.0 during small talk.
 #[derive(Clone, Copy, Debug)]
@@ -570,10 +549,10 @@ pub struct DenseStats {
 }
 
 /// Estimates query-specific background anisotropy `(mu_bg, sigma_bg)` from the lower half of sorted
-/// descending dense scores (`ranks m/2..m`) when `m >= 16`, so up to `m/2` relevant hits never
-/// pollute the background estimate.
+/// descending dense scores (`ranks m/2..m`) when `m >= 8`, so even small stores (8+ memories) get
+/// adaptive anisotropy calibration without relevant hits polluting the background estimate.
 pub fn compute_dense_stats(desc_cosines: &[f64], cosine_floor: f64) -> DenseStats {
-    if desc_cosines.len() < 16 {
+    if desc_cosines.len() < 8 {
         return DenseStats {
             cosine_floor,
             eff_bg: cosine_floor,
@@ -581,11 +560,28 @@ pub fn compute_dense_stats(desc_cosines: &[f64], cosine_floor: f64) -> DenseStat
             adaptive_bg: false,
         };
     }
-    let tail = &desc_cosines[desc_cosines.len() / 2..];
-    let n = tail.len() as f64;
-    let mu = tail.iter().copied().sum::<f64>() / n;
-    let var = tail.iter().map(|&x| (x - mu) * (x - mu)).sum::<f64>() / n;
-    let sigma = var.sqrt().max(0.015);
+    compute_dense_stats_from_samples(&desc_cosines[desc_cosines.len() / 2..], cosine_floor)
+}
+
+/// Computes background anisotropy `(mu_bg, sigma_bg)` from an unbiased corpus sample
+/// (trims the top 25% of samples so on-topic hits inside the sample do not inflate `sigma_bg`).
+pub fn compute_dense_stats_from_samples(samples: &[f64], cosine_floor: f64) -> DenseStats {
+    if samples.len() < 4 {
+        return DenseStats {
+            cosine_floor,
+            eff_bg: cosine_floor,
+            sigma_bg: 0.015,
+            adaptive_bg: false,
+        };
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable_by(|a, b| b.total_cmp(a));
+    let trim = sorted.len() / 4;
+    let body = &sorted[trim..];
+    let n = body.len() as f64;
+    let mu = body.iter().copied().sum::<f64>() / n;
+    let var = body.iter().map(|&x| (x - mu) * (x - mu)).sum::<f64>() / n;
+    let sigma = var.sqrt().clamp(0.015, 0.06);
     DenseStats {
         cosine_floor,
         eff_bg: mu.max(cosine_floor),
@@ -596,10 +592,9 @@ pub fn compute_dense_stats(desc_cosines: &[f64], cosine_floor: f64) -> DenseStat
 
 impl DenseStats {
     /// Signal-to-Noise calibrated dense activation in `[0, 1]` (Why3 verified):
-    /// - Rejects random background-cone noise (`margin < min_margin || z < min_z`) to exact `0.0`
-    ///   unless cosine is overwhelmingly strong (`>= 0.85`, e.g. homogeneous single-topic store).
-    /// - Scales genuine outliers by excess over `eff_bg` relative to `(1 - eff_bg)` so multiple
-    ///   relevant memories (`#1..#5`) all stay active without noise inflation.
+    /// - Adapts automatically across low-, medium-, and high-anisotropy embedding models
+    ///   (e.g. OpenAI, MiniLM, EmbeddingGemma 2) by scaling the margin gate with remaining headroom.
+    /// - Rejects random background-cone noise to exact `0.0` unless cosine is overwhelmingly strong.
     #[inline]
     pub fn activate(&self, cos: f64, min_margin: f64, min_z: f64) -> f64 {
         if !cos.is_finite() || cos <= self.eff_bg {
@@ -611,12 +606,15 @@ impl DenseStats {
         }
         let margin = c - self.eff_bg;
         let z = margin / self.sigma_bg;
+        let headroom = (1.0 - self.eff_bg).max(0.10);
+        let eff_margin = min_margin.min(headroom * 0.28);
+        let eff_z = if self.eff_bg >= 0.55 { min_z * 0.85 } else { min_z };
         let strong_abs = c >= 0.85;
-        if !strong_abs && (margin < min_margin || z < min_z) {
+        if !strong_abs && (margin < eff_margin || z < eff_z) {
             return 0.0;
         }
-        let excess = (margin / (1.0 - self.eff_bg).max(0.10)).clamp(0.0, 1.0);
-        let z_conf = ((z - (min_z - 1.0).max(0.0)) / 2.5).clamp(0.0, 1.0);
+        let excess = (margin / headroom).clamp(0.0, 1.0);
+        let z_conf = ((z - (eff_z - 1.0).max(0.0)) / 2.5).clamp(0.0, 1.0);
         let snr = (excess * (0.45 + 0.55 * z_conf) * 1.65).clamp(0.0, 1.0);
         if strong_abs {
             let abs_sig = ((c - self.cosine_floor) / (1.0 - self.cosine_floor).max(0.10)).clamp(0.0, 1.0);
@@ -655,42 +653,28 @@ pub fn log_strength(stability: f64, last_recall: i64, now: f64) -> f64 {
     s.log2() - dt / s
 }
 
-/// In-memory LLM One Memory engine (runs identically on native and `wasm32`).
-pub struct OneMemory {
+/// Internal staging engine used by `MemoryStore` for compaction, `dream()`, and `undo()`.
+pub(crate) struct OneMemory {
     pub(crate) cfg: Config,
-    pub(crate) policy: Box<dyn MemoryPolicy>,
     pub(crate) next_id: u64,
     pub(crate) traces: HashMap<u64, Trace>,
     pub(crate) slab: FlatInt8Slab,
-    exact_hash: HashMap<u64, Vec<u64>>,
     pub(crate) superseded_by: HashMap<u64, HashSet<u64>>,
-    ns_counts: HashMap<String, usize>,
     implicit_count: usize,
-    pub(crate) index: HybridIndex,
-    exposures: HashMap<u64, Exposure>,
     default_tz: String,
     default_model_id: String,
 }
 
 impl OneMemory {
     pub fn new(cfg: Config) -> Result<Self, String> {
-        Self::with_policy(cfg, Box::new(DefaultPolicy))
-    }
-
-    pub fn with_policy(cfg: Config, policy: Box<dyn MemoryPolicy>) -> Result<Self, String> {
         cfg.validate()?;
         Ok(Self {
             cfg,
-            policy,
             next_id: 1,
             traces: HashMap::new(),
             slab: FlatInt8Slab::default(),
-            exact_hash: HashMap::new(),
             superseded_by: HashMap::new(),
-            ns_counts: HashMap::new(),
             implicit_count: 0,
-            index: HybridIndex::default(),
-            exposures: HashMap::new(),
             default_tz: "UTC".to_owned(),
             default_model_id: String::new(),
         })
@@ -701,77 +685,10 @@ impl OneMemory {
         self.default_model_id = model_id.into();
     }
 
-    pub fn config(&self) -> &Config {
-        &self.cfg
-    }
-
-    pub fn set_config(&mut self, cfg: Config) -> Result<(), String> {
-        cfg.validate()?;
-        self.cfg = cfg;
-        Ok(())
-    }
-
-    pub fn set_policy(&mut self, policy: Box<dyn MemoryPolicy>) {
-        self.policy = policy;
-    }
-
-    pub fn len(&self) -> usize {
-        self.traces.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.traces.is_empty()
-    }
-
-    pub fn implicit_len(&self) -> usize {
-        self.implicit_count
-    }
-
-    pub fn get(&self, id: u64) -> Option<&Trace> {
-        self.traces.get(&id)
-    }
-
-    pub fn get_quant(&self, id: u64) -> Option<QuantVec> {
-        self.slab.get_quant(id)
-    }
-
-    pub fn traces(&self) -> impl Iterator<Item = &Trace> {
-        self.traces.values()
-    }
-
-    pub fn namespace_counts(&self) -> &HashMap<String, usize> {
-        &self.ns_counts
-    }
-
-    pub fn stats(&self, active_model_id: &str) -> Stats {
-        let mut labile = 0usize;
-        let mut stale = 0usize;
-        for t in self.traces.values() {
-            if !t.consolidated {
-                labile += 1;
-            }
-            if !active_model_id.is_empty() && t.model_id != active_model_id {
-                stale += 1;
-            }
-        }
-        Stats {
-            records: self.traces.len(),
-            implicit: self.implicit_count,
-            labile,
-            stale,
-        }
-    }
-
     #[inline]
     pub fn retrievability(&self, t: &Trace, now: f64) -> f64 {
         let s = self.clamp_stability(t.stability, t.perspective);
         retrievability_finite(s, t.last_recall, now)
-    }
-
-    #[inline]
-    pub fn strength(&self, t: &Trace, now: f64) -> f64 {
-        let s = self.clamp_stability(t.stability, t.perspective);
-        s * retrievability_finite(s, t.last_recall, now)
     }
 
     #[inline]
@@ -785,252 +702,6 @@ impl OneMemory {
         s.clamp(1.0, cap)
     }
 
-    fn find_exact(&self, ns: &str, text: &str) -> Option<u64> {
-        let h = hash_ns_text(ns, text);
-        self.exact_hash.get(&h)?.iter().copied().find(|&id| {
-            self.traces.get(&id).is_some_and(|t| t.namespace == ns && t.text == text)
-        })
-    }
-
-    /// Conscious / Explicit encoding (bypasses unconscious salience gate).
-    #[allow(clippy::too_many_arguments)]
-    pub fn remember_explicit(
-        &mut self,
-        namespace: &str,
-        text: &str,
-        kind: MemoryKind,
-        salience: f64,
-        explicit_entities: &[String],
-        vec_f32: &[f32],
-        now: f64,
-    ) -> ObserveOutcome {
-        self.encode_internal(
-            namespace,
-            text,
-            Perspective::User,
-            EncodingMode::Explicit,
-            kind,
-            salience,
-            explicit_entities,
-            vec_f32,
-            now,
-        )
-    }
-
-    /// Unconscious / Implicit stream observation (zero-LLM 3-band salience gate).
-    pub fn observe(
-        &mut self,
-        namespace: &str,
-        text: &str,
-        perspective: Perspective,
-        explicit_entities: &[String],
-        vec_f32: &[f32],
-        now: f64,
-    ) -> ObserveOutcome {
-        if !self.cfg.enabled_perspectives[perspective as usize] || !self.policy.accept_perspective(perspective) {
-            return ObserveOutcome::FilteredOut;
-        }
-        let clean = clean_text(text, self.cfg.text_max);
-        if clean.is_empty() {
-            return ObserveOutcome::FilteredOut;
-        }
-        let ns = normalize_ns(namespace);
-        let entities = extract_entities(&clean, explicit_entities);
-        let salience = self.policy.salience(&clean, perspective, &entities);
-        let salience = if salience.is_finite() { salience.clamp(0.0, 1.0) } else { 0.0 };
-        if salience < self.cfg.gate_min_salience {
-            return ObserveOutcome::FilteredOut;
-        }
-        let qvec = QuantVec::from_f32(vec_f32);
-
-        let mut best_match: Option<(u64, f64)> = None;
-        for (slot, &id) in self.slab.ids.iter().enumerate() {
-            let Some(t) = self.traces.get(&id) else { continue };
-            if t.namespace != ns {
-                continue;
-            }
-            let cos = self.slab.dot_at(slot, &qvec);
-            if best_match.is_none_or(|(_, b)| cos > b) {
-                best_match = Some((id, cos));
-            }
-        }
-
-        if let Some((hit_id, cos)) = best_match {
-            if cos >= self.cfg.gate_dup_cos {
-                let same_or_higher = self.traces.get(&hit_id).is_some_and(|t| {
-                    perspective == t.perspective || perspective == Perspective::User
-                });
-                if same_or_higher {
-                    let promoted = self.reinforce_and_ground(hit_id, perspective, now);
-                    return ObserveOutcome::Reinforced { id: hit_id, promoted };
-                }
-            }
-            // Synaptic Tagging & Capture: User corroborates a prior Thought/Assistant trace.
-            if perspective == Perspective::User
-                && cos >= 0.72
-                && let Some(t) = self.traces.get(&hit_id)
-                && matches!(t.perspective, Perspective::Thought | Perspective::Assistant)
-                && t.kind == MemoryKind::Episodic
-            {
-                self.reinforce_and_ground(hit_id, Perspective::User, now);
-            }
-        }
-
-        let in_update_band = best_match.is_some_and(|(_, cos)| cos >= self.cfg.gate_update_cos);
-        if !in_update_band && salience < self.cfg.gate_novel_salience {
-            return ObserveOutcome::FilteredOut;
-        }
-        let kind = if perspective == Perspective::User && salience >= self.cfg.gate_semantic_salience {
-            MemoryKind::Semantic
-        } else {
-            MemoryKind::Episodic
-        };
-        self.encode_internal(ns, &clean, perspective, EncodingMode::Implicit, kind, salience, explicit_entities, vec_f32, now)
-    }
-
-    fn reinforce_and_ground(&mut self, id: u64, incoming: Perspective, now: f64) -> bool {
-        let Some(snap) = self.traces.get(&id).cloned() else { return false };
-        let r = self.retrievability(&snap, now);
-        let mut promoted = false;
-        let new_persp = if incoming == Perspective::User
-            && matches!(snap.perspective, Perspective::Thought | Perspective::Assistant)
-        {
-            promoted = true;
-            Perspective::User
-        } else {
-            snap.perspective
-        };
-        let new_kind = if promoted && snap.kind == MemoryKind::Episodic {
-            MemoryKind::Semantic
-        } else {
-            snap.kind
-        };
-        let grown = self.clamp_stability(snap.stability * (1.0 + self.cfg.spacing_gain * (1.0 - r)), new_persp);
-        if let Some(tm) = self.traces.get_mut(&id) {
-            tm.perspective = new_persp;
-            tm.kind = new_kind;
-            tm.stability = grown;
-            tm.last_recall = now as i64;
-        }
-        promoted
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn encode_internal(
-        &mut self,
-        namespace: &str,
-        text: &str,
-        perspective: Perspective,
-        encoding: EncodingMode,
-        kind: MemoryKind,
-        salience: f64,
-        explicit_entities: &[String],
-        vec_f32: &[f32],
-        now: f64,
-    ) -> ObserveOutcome {
-        let clean = clean_text(text, self.cfg.text_max);
-        if clean.is_empty() {
-            return ObserveOutcome::FilteredOut;
-        }
-        let ns = normalize_ns(namespace).to_owned();
-        let new_rank = epistemic_rank(perspective, encoding, kind);
-
-        if let Some(existing_id) = self.find_exact(&ns, &clean) {
-            let mut promoted = false;
-            if let Some(old) = self.traces.get(&existing_id).cloned() {
-                let old_rank = epistemic_rank(old.perspective, old.encoding, old.kind);
-                let r = self.retrievability(&old, now);
-                let target_p = if new_rank > old_rank { promoted = true; perspective } else { old.perspective };
-                let target_enc = if new_rank > old_rank { encoding } else { old.encoding };
-                let target_kind = if new_rank > old_rank { kind } else { old.kind };
-                let grown = self.clamp_stability(old.stability * (1.0 + self.cfg.spacing_gain * (1.0 - r)), target_p);
-                if let Some(tm) = self.traces.get_mut(&existing_id) {
-                    if tm.encoding == EncodingMode::Implicit && target_enc == EncodingMode::Explicit {
-                        self.implicit_count = self.implicit_count.saturating_sub(1);
-                    }
-                    tm.perspective = target_p;
-                    tm.encoding = target_enc;
-                    tm.kind = target_kind;
-                    tm.stability = grown;
-                    tm.last_recall = now as i64;
-                }
-            }
-            return ObserveOutcome::Reinforced { id: existing_id, promoted };
-        }
-
-        let qvec = QuantVec::from_f32(vec_f32);
-        let entities = extract_entities(&clean, explicit_entities);
-        let ent_set: HashSet<&str> = entities.iter().map(String::as_str).collect();
-
-        let has_update_cue = self.policy.is_update(&clean);
-        let mut best_old: Option<(u64, f64, f64)> = None;
-        if has_update_cue && !qvec.data.is_empty() {
-            for (slot, &old_id) in self.slab.ids.iter().enumerate() {
-                let Some(t) = self.traces.get(&old_id) else { continue };
-                if t.namespace != ns {
-                    continue;
-                }
-                let old_rank = epistemic_rank(t.perspective, t.encoding, t.kind);
-                if !can_supersede(new_rank, old_rank) {
-                    continue;
-                }
-                let cos = self.slab.dot_at(slot, &qvec);
-                let shared_ent = !ent_set.is_empty() && t.entities.iter().any(|e| ent_set.contains(e.as_str()));
-                let thresh = if shared_ent { self.cfg.theta_supersede_entity } else { self.cfg.theta_supersede };
-                if cos >= thresh && best_old.is_none_or(|(_, b, _)| cos > b) {
-                    best_old = Some((old_id, cos, t.stability));
-                }
-            }
-        }
-        let supersedes = best_old.map(|(id, _, _)| id);
-
-        let id = self.next_id;
-        self.next_id += 1;
-        let sal = if salience.is_finite() { salience.clamp(0.25, 10.0) } else { 1.0 };
-        let base_s = match (encoding, kind, perspective) {
-            // Invariant starts with 90-day half-life (strong, yet finite & naturally decaying!)
-            (_, MemoryKind::Invariant, _) => self.cfg.initial_stability * 90.0 * sal,
-            (EncodingMode::Explicit, MemoryKind::Semantic, _) => self.cfg.initial_stability * 14.0 * sal,
-            (EncodingMode::Implicit, MemoryKind::Semantic, _) => self.cfg.initial_stability * 14.0 * sal,
-            (_, _, Perspective::Affect) => self.cfg.initial_stability * 4.0 * sal,
-            (_, _, Perspective::Thought) => self.cfg.initial_stability * 3.0 * sal,
-            (_, _, Perspective::Assistant) => self.cfg.initial_stability * 7.0 * sal,
-            (EncodingMode::Explicit, MemoryKind::Episodic, _) => self.cfg.initial_stability * 3.0 * sal,
-            (EncodingMode::Implicit, MemoryKind::Episodic, _) => self.cfg.initial_stability * 2.0 * sal,
-        };
-        let stability = if let Some((_, _, old_s)) = best_old {
-            let kind_cap = match (encoding, kind) {
-                (EncodingMode::Implicit, MemoryKind::Episodic) => 7.0 * DAY,
-                (EncodingMode::Implicit, MemoryKind::Semantic) => 30.0 * DAY,
-                _ => self.cfg.max_stability,
-            };
-            let inherited = (0.5 * old_s).max(base_s).min(kind_cap);
-            self.clamp_stability(inherited, perspective)
-        } else {
-            self.clamp_stability(base_s, perspective)
-        };
-
-        let trace = Trace {
-            id,
-            namespace: ns,
-            text: clean,
-            perspective,
-            encoding,
-            kind,
-            created_at: now as i64,
-            tz: self.default_tz.clone(),
-            last_recall: now as i64,
-            stability,
-            consolidated: supersedes.is_none(),
-            entities,
-            supersedes,
-            model_id: if qvec.data.is_empty() { String::new() } else { self.default_model_id.clone() },
-        };
-        self.insert_trace(trace, &qvec);
-        let evicted = self.evict_soft_dual_tier(id, encoding, now);
-        ObserveOutcome::Encoded { id, superseded: supersedes, evicted }
-    }
-
     pub(crate) fn insert_trace(&mut self, t: Trace, qvec: &QuantVec) {
         let id = t.id;
         if id >= self.next_id {
@@ -1039,13 +710,9 @@ impl OneMemory {
         if !qvec.data.is_empty() {
             self.slab.insert(id, qvec);
         }
-        let h = hash_ns_text(&t.namespace, &t.text);
-        self.exact_hash.entry(h).or_default().push(id);
-        *self.ns_counts.entry(t.namespace.clone()).or_insert(0) += 1;
         if t.encoding == EncodingMode::Implicit {
             self.implicit_count += 1;
         }
-        self.index.add(id, &t.text, &t.entities);
         if let Some(old_id) = t.supersedes {
             self.superseded_by.entry(old_id).or_default().insert(id);
         }
@@ -1055,24 +722,9 @@ impl OneMemory {
     pub(crate) fn remove_trace(&mut self, id: u64) -> Option<(Trace, QuantVec, Vec<u64>)> {
         let t = self.traces.remove(&id)?;
         let qvec = self.slab.remove(id).unwrap_or(QuantVec { scale: 1.0, data: Vec::new() });
-        let h = hash_ns_text(&t.namespace, &t.text);
-        if let Some(bucket) = self.exact_hash.get_mut(&h) {
-            bucket.retain(|&x| x != id);
-            if bucket.is_empty() {
-                self.exact_hash.remove(&h);
-            }
-        }
-        if let Some(c) = self.ns_counts.get_mut(&t.namespace) {
-            *c = c.saturating_sub(1);
-            if *c == 0 {
-                self.ns_counts.remove(&t.namespace);
-            }
-        }
         if t.encoding == EncodingMode::Implicit {
             self.implicit_count = self.implicit_count.saturating_sub(1);
         }
-        self.index.remove(id);
-        self.exposures.remove(&id);
         if let Some(old_id) = t.supersedes
             && let Some(set) = self.superseded_by.get_mut(&old_id)
         {
@@ -1087,37 +739,6 @@ impl OneMemory {
             .map(|s| s.into_iter().collect())
             .unwrap_or_default();
         Some((t, qvec, incoming))
-    }
-
-    /// Updates a trace's embedding vector (e.g. after switching embedding model via `/memory reindex`).
-    pub fn update_vector(&mut self, id: u64, model_id: &str, vec_f32: &[f32]) -> bool {
-        let Some(t) = self.traces.get_mut(&id) else { return false };
-        let q = QuantVec::from_f32(vec_f32);
-        if q.data.is_empty() {
-            return false;
-        }
-        t.model_id = model_id.to_owned();
-        self.slab.insert(id, &q);
-        true
-    }
-
-    pub fn forget(&mut self, id: u64) -> bool {
-        self.remove_trace(id).is_some()
-    }
-
-    pub fn forget_namespace(&mut self, namespace: &str) -> usize {
-        let ns = normalize_ns(namespace);
-        let ids: Vec<u64> = self
-            .traces
-            .values()
-            .filter(|t| t.namespace == ns)
-            .map(|t| t.id)
-            .collect();
-        let n = ids.len();
-        for id in ids {
-            self.remove_trace(id);
-        }
-        n
     }
 
     /// Naturally fades out ANY trace (including `Explicit` & `Invariant`) whose retrievability has
@@ -1139,13 +760,8 @@ impl OneMemory {
         ids
     }
 
-    /// Soft dual-tier + namespace-quota eviction (Why3 verified):
-    /// 1. Unconscious (`Implicit`) traces above `implicit_cap` are evicted first.
-    /// 2. When total `capacity` is exceeded, implicit traces and *decayed* explicit/invariant traces
-    ///    (`R(t) < explicit_decay_evict_r`) are eligible before healthy explicit/invariant traces;
-    ///    if capacity is still exceeded, even healthy explicit/invariant traces are evicted in strict
-    ///    log-strength order `log2(S) - dt/S`.
-    fn evict_soft_dual_tier(&mut self, just_inserted: u64, inserted_mode: EncodingMode, now: f64) -> Vec<u64> {
+    /// Soft dual-tier eviction (Why3 verified).
+    pub(crate) fn evict_soft_dual_tier(&mut self, just_inserted: u64, inserted_mode: EncodingMode, now: f64) -> Vec<u64> {
         let mut evicted = Vec::new();
         let cutoff = (now - self.cfg.grace_period) as i64;
 
@@ -1161,13 +777,6 @@ impl OneMemory {
 
                 if only_implicit_or_decayed && t.encoding != EncodingMode::Implicit && !is_decayed_explicit {
                     continue;
-                }
-                if !only_implicit_or_decayed {
-                    let ns_c = *eng.ns_counts.get(&t.namespace).unwrap_or(&0);
-                    let quota = *eng.cfg.ns_quotas.get(&t.namespace).unwrap_or(&0);
-                    if ns_c <= quota && !is_decayed_explicit {
-                        continue;
-                    }
                 }
                 if !allow_young && t.created_at > cutoff {
                     continue;
@@ -1210,183 +819,7 @@ impl OneMemory {
         evicted
     }
 
-    pub fn recall(
-        &mut self,
-        namespace: &str,
-        query: &str,
-        query_vec_f32: &[f32],
-        now: f64,
-        historical: bool,
-    ) -> Recall {
-        self.recall_filtered(namespace, query, query_vec_f32, now, historical, |_| true)
-    }
-
-    pub fn recall_filtered<P>(
-        &mut self,
-        namespace: &str,
-        query: &str,
-        query_vec_f32: &[f32],
-        now: f64,
-        historical: bool,
-        predicate: P,
-    ) -> Recall
-    where
-        P: Fn(&Trace) -> bool,
-    {
-        self.exposures.clear();
-        let res = self.peek_filtered(namespace, query, query_vec_f32, now, historical, predicate);
-        for item in &res.items {
-            if let Some(t) = self.traces.get(&item.id).cloned() {
-                let act = item.score.clamp(0.0, 1.0);
-                let new_s = self.clamp_stability(
-                    t.stability * (1.0 + self.cfg.spacing_gain * 0.5 * act * (1.0 - item.retrievability)),
-                    t.perspective,
-                );
-                if let Some(tm) = self.traces.get_mut(&item.id) {
-                    tm.stability = new_s;
-                    tm.last_recall = now as i64;
-                }
-                self.exposures.insert(item.id, Exposure { activation: act, retrievability: item.retrievability });
-            }
-        }
-        res
-    }
-
-    pub fn peek(
-        &self,
-        namespace: &str,
-        query: &str,
-        query_vec_f32: &[f32],
-        now: f64,
-        historical: bool,
-    ) -> Recall {
-        self.peek_filtered(namespace, query, query_vec_f32, now, historical, |_| true)
-    }
-
-    pub fn peek_filtered<P>(
-        &self,
-        namespace: &str,
-        query: &str,
-        query_vec_f32: &[f32],
-        now: f64,
-        historical: bool,
-        predicate: P,
-    ) -> Recall
-    where
-        P: Fn(&Trace) -> bool,
-    {
-        if self.traces.is_empty() {
-            return Recall::default();
-        }
-        let qvec = QuantVec::from_f32(query_vec_f32);
-        let bm25 = self.index.search_bm25(query);
-        let q_ents = extract_entities(query, &[]);
-
-        let raw_dense = self.slab.top_k_exact(&qvec, 64);
-        let desc_cos: Vec<f64> = raw_dense.iter().map(|x| x.1).collect();
-        let dstats = compute_dense_stats(&desc_cos, self.cfg.cosine_floor);
-        let contrastive = |cos: f64| -> f64 {
-            dstats.activate(cos, self.cfg.min_dense_margin, self.cfg.min_dense_z)
-        };
-
-        let mut base_map: HashMap<u64, (f64, f64)> = HashMap::with_capacity(128);
-        for &(id, cos) in &raw_dense {
-            let dc = contrastive(cos);
-            let l = *bm25.get(&id).unwrap_or(&0.0);
-            base_map.insert(id, (dc, l));
-        }
-        if !bm25.is_empty() {
-            let mut lex_top: Vec<(u64, f64)> = bm25.iter().map(|(&id, &l)| (id, l)).collect();
-            let lk = 64.min(lex_top.len());
-            if lex_top.len() > lk {
-                lex_top.select_nth_unstable_by(lk - 1, |a, b| b.1.total_cmp(&a.1));
-                lex_top.truncate(lk);
-            }
-            for (id, l) in lex_top {
-                base_map.entry(id).or_insert_with(|| (contrastive(self.slab.dot_id(id, &qvec)), l));
-            }
-        }
-        let mut base_scores: Vec<(u64, f64, f64)> = base_map.into_iter().map(|(id, (dc, l))| (id, dc, l)).collect();
-        base_scores.sort_unstable_by(|a, b| {
-            (self.cfg.w_dense * b.1 + self.cfg.w_lexical * b.2)
-                .total_cmp(&(self.cfg.w_dense * a.1 + self.cfg.w_lexical * a.2))
-        });
-        let dense_map: HashMap<u64, f64> = base_scores.iter().map(|&(id, dc, _)| (id, dc)).collect();
-        let seeds: Vec<(u64, f64)> = base_scores
-            .iter()
-            .take(8)
-            .map(|&(id, dc, l)| (id, (self.cfg.w_dense * dc + self.cfg.w_lexical * l).clamp(0.0, 1.0)))
-            .collect();
-        let graph_act = self.index.spread_graph(&q_ents, &seeds);
-
-        let mut candidates: Vec<Recalled> = Vec::new();
-        let mut seen: HashSet<u64> = HashSet::new();
-        for id in base_scores.iter().map(|x| x.0).chain(graph_act.keys().copied()) {
-            if !seen.insert(id) {
-                continue;
-            }
-            let Some(t) = self.traces.get(&id) else { continue };
-            if !predicate(t) {
-                continue;
-            }
-            let r = self.retrievability(t, now);
-            if !historical && self.cfg.forget_below_r > 0.0 && r < self.cfg.forget_below_r {
-                continue;
-            }
-            let d = match dense_map.get(&id) {
-                Some(&v) => v,
-                None => contrastive(self.slab.dot_id(id, &qvec)),
-            };
-            let l = *bm25.get(&id).unwrap_or(&0.0);
-            let g = *graph_act.get(&id).unwrap_or(&0.0);
-            let rel = hybrid_relevance(self.cfg.w_dense, self.cfg.w_lexical, self.cfg.w_graph, d, l, g);
-            let ns_w = if namespace.is_empty() || t.namespace == namespace || t.namespace == "global" {
-                1.0
-            } else {
-                self.cfg.cross_ns_weight
-            };
-            let is_superseded = !historical && self.superseded_by.get(&id).is_some_and(|s| !s.is_empty());
-            let damp = if is_superseded { self.cfg.conflict_damp } else { 1.0 };
-            let persp_w = self.cfg.perspective_weights[t.perspective as usize];
-            let score = rel * ns_w * persp_w * (self.cfg.alpha + (1.0 - self.cfg.alpha) * r) * damp;
-            if score >= self.cfg.min_score {
-                candidates.push(Recalled {
-                    id,
-                    namespace: t.namespace.clone(),
-                    perspective: t.perspective,
-                    encoding: t.encoding,
-                    kind: t.kind,
-                    text: t.text.clone(),
-                    score,
-                    dense: d,
-                    lexical: l,
-                    graph: g,
-                    retrievability: r,
-                    damped: is_superseded,
-                });
-            }
-        }
-        select_mmr_pack(&self.cfg, candidates, |a, b| self.slab.dot_ids(a, b))
-    }
-
-    pub fn cite(&mut self, ids: &[u64]) -> Vec<u64> {
-        let mut boosted = Vec::new();
-        for &id in ids {
-            let Some(exp) = self.exposures.remove(&id) else { continue };
-            if let Some(t) = self.traces.get(&id).cloned() {
-                let partial = 1.0 + self.cfg.spacing_gain * 0.5 * exp.activation * (1.0 - exp.retrievability);
-                let full = 1.0 + self.cfg.spacing_gain * (1.0 - exp.retrievability);
-                let new_s = self.clamp_stability(t.stability * (full / partial), t.perspective);
-                if let Some(tm) = self.traces.get_mut(&id) {
-                    tm.stability = new_s;
-                }
-                boosted.push(id);
-            }
-        }
-        boosted
-    }
-
-    /// Returns candidate clusters (each a `Vec<Trace>` sharing `(namespace, perspective)`) for interactive
+    /// Returns candidate clusters (each a `Vec<Trace>` sharing `perspective`) for interactive
     /// or batch `dream()` adjudication (Phase 1 labile + Phase 2 dense schedule/topic clusters).
     pub fn clusters(&self, budget: usize) -> Vec<Vec<Trace>> {
         let mut out = Vec::new();
@@ -1462,7 +895,7 @@ impl OneMemory {
                 continue;
             }
             let Some(ot) = self.traces.get(&oid) else { continue };
-            if ot.namespace != seed.namespace || ot.perspective != seed.perspective {
+            if ot.perspective != seed.perspective {
                 continue;
             }
             if older_only && ot.created_at > seed.created_at {
@@ -1485,7 +918,6 @@ impl OneMemory {
                 .iter()
                 .map(|t| DreamMember {
                     id: t.id.to_string(),
-                    namespace: t.namespace.clone(),
                     perspective: t.perspective.tag().to_owned(),
                     text: t.text.clone(),
                     local_time: fmt_local(t.created_at, &t.tz),
@@ -1515,10 +947,9 @@ impl OneMemory {
             absorbed_meta.push(t);
             absorbed_vecs.push(q);
         }
-        let ns = absorbed_meta[0].namespace.clone();
         let persp = absorbed_meta[0].perspective;
-        if absorbed_meta.iter().any(|t| t.namespace != ns || t.perspective != persp) {
-            return Err("consolidation batch must share namespace and perspective".into());
+        if absorbed_meta.iter().any(|t| t.perspective != persp) {
+            return Err("consolidation batch must share perspective".into());
         }
         let qgists: Vec<(String, QuantVec)> = gists
             .iter()
@@ -1539,6 +970,9 @@ impl OneMemory {
         } else {
             MemoryKind::Semantic
         };
+        let inherited_ents: Vec<String> = normalize_entities(
+            &absorbed_meta.iter().flat_map(|t| t.entities.iter().cloned()).collect::<Vec<_>>(),
+        );
         let mut absorbed_full = Vec::with_capacity(absorbed_ids.len());
         let mut incoming_supersedes = Vec::new();
         for &id in absorbed_ids {
@@ -1553,10 +987,8 @@ impl OneMemory {
         for (text, qvec) in qgists {
             let id = self.next_id;
             self.next_id += 1;
-            let ents = extract_entities(&text, &[]);
             let trace = Trace {
                 id,
-                namespace: ns.clone(),
                 text,
                 perspective: persp,
                 encoding: EncodingMode::Explicit,
@@ -1566,7 +998,7 @@ impl OneMemory {
                 last_recall: now as i64,
                 stability: self.clamp_stability(max_s * 1.2, persp),
                 consolidated: true,
-                entities: ents,
+                entities: inherited_ents.clone(),
                 supersedes: None,
                 model_id: newest.model_id.clone(),
             };
@@ -1678,11 +1110,12 @@ impl OneMemory {
         let target_ids: Vec<u64> = if decision.absorbed_ids.is_empty() {
             cluster_ids.to_vec()
         } else {
+            let mut seen = HashSet::new();
             decision
                 .absorbed_ids
                 .iter()
                 .filter_map(|s| s.parse::<u64>().ok())
-                .filter(|id| cluster_ids.contains(id))
+                .filter(|id| cluster_ids.contains(id) && seen.insert(*id))
                 .collect()
         };
         let target_ids = if target_ids.is_empty() { cluster_ids.to_vec() } else { target_ids };
@@ -1693,22 +1126,6 @@ impl OneMemory {
         }
         let gists: Vec<(String, Vec<f32>)> = decision.memories.iter().cloned().zip(vecs).collect();
         self.apply_consolidation(&target_ids, &gists, now)
-    }
-
-    pub fn approx_ram_bytes(&self) -> usize {
-        let meta: usize = self
-            .traces
-            .values()
-            .map(|t| {
-                std::mem::size_of::<Trace>()
-                    + t.namespace.len()
-                    + t.text.len()
-                    + t.tz.len()
-                    + t.model_id.len()
-                    + t.entities.len() * 24
-            })
-            .sum();
-        meta + self.slab.approx_ram_bytes() + self.index.approx_ram_bytes()
     }
 }
 
@@ -1754,7 +1171,7 @@ where
     let mut out = Recall::default();
     let mut used = 0usize;
     for item in selected {
-        let line = format!("[{}|{} #{}] {}\n", item.namespace, item.perspective.tag(), item.id, item.text);
+        let line = format!("[{} #{}] {}\n", item.perspective.tag(), item.id, item.text);
         let cost = line.chars().count();
         if !out.pack_text.is_empty() && used + cost > cfg.budget_chars {
             continue;
@@ -1766,62 +1183,8 @@ where
     out
 }
 
-pub fn normalize_ns(ns: &str) -> &str {
-    let t = ns.trim();
-    if t.is_empty() { "general" } else { t }
-}
-
-pub fn hash_ns_text(ns: &str, text: &str) -> u64 {
-    let mut buf = Vec::with_capacity(ns.len() + 1 + text.len());
-    buf.extend_from_slice(ns.as_bytes());
-    buf.push(0xFF);
-    buf.extend_from_slice(text.as_bytes());
-    fnv1a_64(&buf)
-}
-
-pub fn default_is_update(text: &str) -> bool {
-    let cues = [
-        "引っ越し", "移行", "廃止", "更新", "修正", "変更", "変わっ", "代わりに", "現在は", "新しく",
-        "延期", "中止", "キャンセル", "リスケ",
-        "moved to", "migrated", "switched to", "updated", "changed to", "replaced", "no longer",
-        "instead of", "rescheduled", "canceled", "cancelled", "postponed",
-    ];
-    let lower = text.to_ascii_lowercase();
-    cues.iter().any(|kw| text.contains(kw) || lower.contains(kw))
-}
-
-pub fn default_salience(text: &str, perspective: Perspective, entities: &[String]) -> f64 {
-    let mut s = 0.0f64;
-    if !entities.is_empty() {
-        s += 0.45 + (entities.len().min(3) as f64) * 0.08;
-    }
-    if text.chars().any(|c| c.is_ascii_digit()) {
-        let stripped = text.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == ' ');
-        if stripped.contains('.') || stripped.contains('=') || stripped.contains('%') || stripped.contains(':') || stripped.contains("202") {
-            s += 0.30;
-        }
-    }
-    let high_cues = [
-        "アレルギー", "禁止", "絶対", "引っ越し", "移行", "廃止", "採用", "発散", "原因",
-        "修正", "約束", "次回", "提案", "推奨", "仮説", "検証", "好き", "飼い始め", "予定", "会議", "旅行",
-        "疲れ", "落ち込", "嬉し", "不安", "感謝", "ストレス", "励まし",
-        "allergy", "never", "migrated", "promised", "recommend", "hypothesis", "root cause", "burnt out",
-        "went to", "moved", "adopted", "painted", "started", "decided", "favorite", "prefer",
-        "love", "family", "school", "college", "career", "job", "group", "book", "trip", "meeting", "schedule",
-        "yesterday", "last week", "next week", "january", "february", "march", "april",
-        "may", "june", "july", "august", "september", "october", "november", "december",
-    ];
-    let lower = text.to_ascii_lowercase();
-    if high_cues.iter().any(|kw| text.contains(kw) || lower.contains(kw)) {
-        s += 0.50;
-    }
-    if text.chars().count() >= 65 && !text.starts_with("Day ") {
-        s += 0.35;
-    }
-    if perspective == Perspective::Affect {
-        s += 0.35;
-    }
-    s.clamp(0.0, 1.0)
+pub fn hash_text(text: &str) -> u64 {
+    fnv1a_64(text.as_bytes())
 }
 
 pub fn clean_text(text: &str, max_chars: usize) -> String {

@@ -14,10 +14,10 @@ use crate::dream::{DreamDecision, DreamRequest};
 use crate::engine::{
     Config, ConsolidationReport, DefaultPolicy, EncodingMode, MemoryKind, MemoryPolicy,
     ObserveOutcome, OneMemory, Perspective, Recall, Recalled, Stats, Trace, clean_text,
-    compute_dense_stats, hash_ns_text, hybrid_relevance, log_strength, normalize_ns,
+    compute_dense_stats, compute_dense_stats_from_samples, hash_text, hybrid_relevance,
     retrievability_finite, select_mmr_pack,
 };
-use crate::index::{FlatCsrIndex, HybridIndex, extract_entities, fnv1a_64};
+use crate::index::{FlatCsrIndex, HybridIndex, fnv1a_64, normalize_entities};
 use crate::quant::{MAX_VEC_DIM, QuantVec, choose_head_dim, dot_i8_i32, find_min, norm_i8};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const SNAP_MAGIC: &[u8; 4] = b"LOM1";
-const SNAP_VER: u32 = 1;
+const SNAP_VER: u32 = 2;
 const HEADER_LEN: usize = 128;
 const PACKED_META_LEN: usize = 88;
 const WAL_MAGIC: &[u8; 4] = b"LMW1";
@@ -136,8 +136,7 @@ impl SnapHeader {
 #[derive(Clone, Copy, Debug)]
 struct PackedMeta {
     id: u64,
-    ns_hash: u64,
-    ns_text_hash: u64,
+    text_hash: u64,
     model_hash: u64,
     arena_off: u64,
     arena_len: u32,
@@ -152,8 +151,7 @@ impl PackedMeta {
     fn encode(&self) -> [u8; PACKED_META_LEN] {
         let mut b = [0u8; PACKED_META_LEN];
         b[0..8].copy_from_slice(&self.id.to_le_bytes());
-        b[8..16].copy_from_slice(&self.ns_hash.to_le_bytes());
-        b[16..24].copy_from_slice(&self.ns_text_hash.to_le_bytes());
+        b[16..24].copy_from_slice(&self.text_hash.to_le_bytes());
         b[24..32].copy_from_slice(&self.model_hash.to_le_bytes());
         b[32..40].copy_from_slice(&self.arena_off.to_le_bytes());
         b[40..44].copy_from_slice(&self.arena_len.to_le_bytes());
@@ -168,8 +166,7 @@ impl PackedMeta {
     fn decode(b: &[u8]) -> Self {
         Self {
             id: u64::from_le_bytes(b[0..8].try_into().unwrap()),
-            ns_hash: u64::from_le_bytes(b[8..16].try_into().unwrap()),
-            ns_text_hash: u64::from_le_bytes(b[16..24].try_into().unwrap()),
+            text_hash: u64::from_le_bytes(b[16..24].try_into().unwrap()),
             model_hash: u64::from_le_bytes(b[24..32].try_into().unwrap()),
             arena_off: u64::from_le_bytes(b[32..40].try_into().unwrap()),
             arena_len: u32::from_le_bytes(b[40..44].try_into().unwrap()),
@@ -293,6 +290,7 @@ pub struct MemoryStore {
     policy: Box<dyn MemoryPolicy>,
     header: Option<SnapHeader>,
     snap_file: Option<File>,
+    wal_file: Option<File>,
     next_id: u64,
     hot: Option<HotSnapshot>,
     wal: WalOverlay,
@@ -341,6 +339,7 @@ impl MemoryStore {
             policy,
             header,
             snap_file,
+            wal_file: None,
             next_id,
             hot: None,
             wal,
@@ -452,7 +451,6 @@ impl MemoryStore {
     #[allow(clippy::too_many_arguments)]
     pub fn remember_explicit(
         &mut self,
-        namespace: &str,
         text: &str,
         kind: MemoryKind,
         salience: f64,
@@ -461,7 +459,6 @@ impl MemoryStore {
         now: f64,
     ) -> Result<ObserveOutcome, String> {
         self.write_trace(
-            namespace,
             text,
             Perspective::User,
             EncodingMode::Explicit,
@@ -473,10 +470,9 @@ impl MemoryStore {
         )
     }
 
-    /// Unconscious stream observation: rejects chatter in O(1) before touching disk!
+    /// Unconscious stream observation with O(1) WAL persistence.
     pub fn observe(
         &mut self,
-        namespace: &str,
         text: &str,
         perspective: Perspective,
         explicit_entities: &[String],
@@ -490,8 +486,21 @@ impl MemoryStore {
         if clean.is_empty() {
             return Ok(ObserveOutcome::FilteredOut);
         }
-        let ns = normalize_ns(namespace);
-        let entities = extract_entities(&clean, explicit_entities);
+        if vec_f32.len() > MAX_VEC_DIM {
+            return Err(format!("vector dim {} exceeds MAX_VEC_DIM ({MAX_VEC_DIM})", vec_f32.len()));
+        }
+        if clean.len() > MAX_STR_BYTES
+            || self.default_tz.len() > MAX_STR_BYTES
+            || self.default_model_id.len() > MAX_STR_BYTES
+        {
+            return Err("trace metadata exceeds MAX_STR_BYTES".into());
+        }
+        if explicit_entities.len() > u16::MAX as usize
+            || explicit_entities.iter().any(|e| e.len() > MAX_STR_BYTES)
+        {
+            return Err("entities exceed serialization limits".into());
+        }
+        let entities = normalize_entities(explicit_entities);
         let salience = self.policy.salience(&clean, perspective, &entities);
         let salience = if salience.is_finite() { salience.clamp(0.0, 1.0) } else { 0.0 };
         if salience < self.cfg.gate_min_salience {
@@ -499,7 +508,7 @@ impl MemoryStore {
         }
 
         let qvec = QuantVec::from_f32(vec_f32);
-        let best_match = self.nearest_in_namespace(ns, &qvec)?;
+        let best_match = self.nearest_trace(&qvec)?;
         if let Some((hit_id, cos)) = best_match {
             if cos >= self.cfg.gate_dup_cos
                 && let Some(hit) = self.get(hit_id)?
@@ -526,13 +535,12 @@ impl MemoryStore {
         } else {
             MemoryKind::Episodic
         };
-        self.write_trace(ns, &clean, perspective, EncodingMode::Implicit, kind, salience, explicit_entities, vec_f32, now)
+        self.write_trace(&clean, perspective, EncodingMode::Implicit, kind, salience, explicit_entities, vec_f32, now)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn write_trace(
         &mut self,
-        namespace: &str,
         text: &str,
         perspective: Perspective,
         encoding: EncodingMode,
@@ -546,12 +554,25 @@ impl MemoryStore {
         if clean.is_empty() {
             return Ok(ObserveOutcome::FilteredOut);
         }
-        let ns = normalize_ns(namespace).to_owned();
+        if vec_f32.len() > MAX_VEC_DIM {
+            return Err(format!("vector dim {} exceeds MAX_VEC_DIM ({MAX_VEC_DIM})", vec_f32.len()));
+        }
+        if clean.len() > MAX_STR_BYTES
+            || self.default_tz.len() > MAX_STR_BYTES
+            || self.default_model_id.len() > MAX_STR_BYTES
+        {
+            return Err("trace metadata exceeds MAX_STR_BYTES".into());
+        }
+        if explicit_entities.len() > u16::MAX as usize
+            || explicit_entities.iter().any(|e| e.len() > MAX_STR_BYTES)
+        {
+            return Err("entities exceed serialization limits".into());
+        }
         let new_rank = crate::engine::epistemic_rank(perspective, encoding, kind);
-        let nth = hash_ns_text(&ns, &clean);
+        let th = hash_text(&clean);
 
-        // Exact dedup check against WAL inserts + HotSnapshot `ns_text_hash` (zero String reads!)
-        if let Some(existing_id) = self.find_exact_id(&ns, &clean, nth)?
+        // Exact dedup check against WAL inserts + HotSnapshot `text_hash` (zero String reads!)
+        if let Some(existing_id) = self.find_exact_id(&clean, th)?
             && let Some(old) = self.get(existing_id)?
         {
             let old_rank = crate::engine::epistemic_rank(old.perspective, old.encoding, old.kind);
@@ -577,12 +598,12 @@ impl MemoryStore {
         }
 
         let qvec = QuantVec::from_f32(vec_f32);
-        let entities = extract_entities(&clean, explicit_entities);
+        let entities = normalize_entities(explicit_entities);
         let has_update_cue = self.policy.is_update(&clean);
         let mut best_old: Option<(u64, f64, f64)> = None;
         if has_update_cue
             && !qvec.data.is_empty()
-            && let Some((oid, cos)) = self.nearest_in_namespace(&ns, &qvec)?
+            && let Some((oid, cos)) = self.nearest_trace(&qvec)?
             && let Some(old) = self.get(oid)?
         {
             let old_rank = crate::engine::epistemic_rank(old.perspective, old.encoding, old.kind);
@@ -607,8 +628,8 @@ impl MemoryStore {
             (_, _, Perspective::Affect) => self.cfg.initial_stability * 4.0 * sal,
             (_, _, Perspective::Thought) => self.cfg.initial_stability * 3.0 * sal,
             (_, _, Perspective::Assistant) => self.cfg.initial_stability * 7.0 * sal,
-            (EncodingMode::Explicit, MemoryKind::Episodic, _) => self.cfg.initial_stability * 3.0 * sal,
-            (EncodingMode::Implicit, MemoryKind::Episodic, _) => self.cfg.initial_stability * 2.0 * sal,
+            (EncodingMode::Explicit, MemoryKind::Episodic, _) => self.cfg.initial_stability * 14.0 * sal,
+            (EncodingMode::Implicit, MemoryKind::Episodic, _) => self.cfg.initial_stability * 14.0 * sal,
         };
         let stability = if let Some((_, _, old_s)) = best_old {
             let kind_cap = match (encoding, kind) {
@@ -623,7 +644,6 @@ impl MemoryStore {
 
         let trace = Trace {
             id,
-            namespace: ns,
             text: clean,
             perspective,
             encoding,
@@ -660,6 +680,9 @@ impl MemoryStore {
 
     /// **O(1) WAL Vector Reindex Update**.
     pub fn update_vector(&mut self, id: u64, model_id: &str, vec_f32: &[f32]) -> Result<bool, String> {
+        if vec_f32.len() > MAX_VEC_DIM || model_id.len() > MAX_STR_BYTES {
+            return Err("vector dim or model_id exceeds serialization limits".into());
+        }
         if self.get(id)?.is_none() {
             return Ok(false);
         }
@@ -673,7 +696,7 @@ impl MemoryStore {
         payload.extend_from_slice(&q.scale.to_le_bytes());
         payload.extend_from_slice(&(q.data.len() as u32).to_le_bytes());
         payload.extend(q.data.iter().map(|&x| x as u8));
-        append_wal_frame(&self.wal_path, 4, &payload)?;
+        self.append_wal_frame(4, &payload)?;
         self.wal.op_count += 1;
         if let Some((t, qv)) = self.wal.inserts.get_mut(&id) {
             t.model_id = model_id.to_owned();
@@ -688,14 +711,13 @@ impl MemoryStore {
     /// seeks Cold Tail ONLY for Cauchy-Schwarz survivors, and seeks Cold Arena ONLY for Top-K winners!
     pub fn recall(
         &mut self,
-        namespace: &str,
         query: &str,
         query_vec_f32: &[f32],
         now: f64,
         historical: bool,
     ) -> Result<Recall, String> {
         self.exposures.clear();
-        let res = self.peek(namespace, query, query_vec_f32, now, historical)?;
+        let res = self.peek(query, query_vec_f32, now, historical)?;
         for item in &res.items {
             if let Some(t) = self.get(item.id)? {
                 let act = item.score.clamp(0.0, 1.0);
@@ -715,13 +737,15 @@ impl MemoryStore {
                 self.exposures.insert(item.id, (act, item.retrievability));
             }
         }
+        if self.wal.op_count >= self.cfg.wal_compact_threshold {
+            let _ = self.compact(now)?;
+        }
         Ok(res)
     }
 
     /// Read-only hybrid search using Hot Snapshot + on-demand Cold Tail & Cold Arena seeks + WAL overlay.
     pub fn peek(
         &mut self,
-        namespace: &str,
         query: &str,
         query_vec_f32: &[f32],
         now: f64,
@@ -729,18 +753,18 @@ impl MemoryStore {
     ) -> Result<Recall, String> {
         self.ensure_hot()?;
         let qvec = QuantVec::from_f32(query_vec_f32);
-        let q_ents = extract_entities(query, &[]);
 
         // 1. Exact Top-64 dense scan across HotSnapshot (zero HashMap lookups when WAL clean!) + WAL overlay
         let mut raw_dense: Vec<(u64, f64)> = Vec::with_capacity(64);
+        let mut bg_samples: Vec<f64> = Vec::new();
         let mut alive_slots: Vec<bool> = Vec::new();
         let mut bm25_by_id: HashMap<u64, f64> = HashMap::new();
 
         if let (Some(hdr), Some(hot)) = (self.header, &self.hot) {
             let n = hot.meta.len();
-            alive_slots = vec![true; n];
             let has_wal_masks = !self.wal.removed.is_empty() || !self.wal.inserts.is_empty();
             if has_wal_masks {
+                alive_slots = vec![true; n];
                 for (slot, m) in hot.meta.iter().enumerate() {
                     if self.wal.removed.contains(&m.id) || self.wal.inserts.contains_key(&m.id) {
                         alive_slots[slot] = false;
@@ -797,8 +821,8 @@ impl MemoryStore {
                         item.0 = hot.meta[item.0 as usize].id;
                     }
                 } else {
-                    for (slot, &is_alive) in alive_slots.iter().enumerate() {
-                        if !is_alive {
+                    for slot in 0..n {
+                        if !alive_slots.is_empty() && !alive_slots[slot] {
                             continue;
                         }
                         let id = hot.meta[slot].id;
@@ -847,6 +871,66 @@ impl MemoryStore {
                         raw_dense.push((id, cos.clamp(-1.0, 1.0)));
                     }
                 }
+                // Unbiased corpus background sample (<=64 evenly spaced slots, ~2us) when N > 64
+                if n > 64 {
+                    let stride = (n / 64).max(1);
+                    bg_samples.reserve(64);
+                    let mut slot = 0usize;
+                    while slot < n && bg_samples.len() < 64 {
+                        if alive_slots.is_empty() || alive_slots[slot] {
+                            let hs = slot * hdim;
+                            let mut dot = dot_i8_i32(&hot.head_data[hs..hs + hdim], q_head);
+                            if tdim > 0 {
+                                let ts = slot * tdim;
+                                dot += dot_i8_i32(&hot.tail_data[ts..ts + tdim], q_tail);
+                            }
+                            let c = (f64::from(dot) * f64::from(hot.scales[slot]) * sq).clamp(-1.0, 1.0);
+                            if c.is_finite() {
+                                bg_samples.push(c);
+                            }
+                        }
+                        slot += stride;
+                    }
+                }
+            } else if hdr.dim > 0 && !qvec.data.is_empty() {
+                // Matryoshka / cross-dimension prefix cosine fallback
+                let common = (hdr.dim as usize).min(qvec.data.len());
+                let hdim = hdr.head_dim as usize;
+                let tdim = hdr.tail_dim as usize;
+                let q_pref = &qvec.data[..common];
+                let q_norm = f64::from(norm_i8(q_pref));
+                if q_norm > 1e-12 {
+                    let k = 64usize.min(n);
+                    let mut top: Vec<(u64, f64)> = Vec::with_capacity(k + 1);
+                    let hc = common.min(hdim);
+                    let tc = common.saturating_sub(hdim);
+                    for slot in 0..n {
+                        if !alive_slots.is_empty() && !alive_slots[slot] {
+                            continue;
+                        }
+                        let id = hot.meta[slot].id;
+                        let cos = if let Some((_, uq)) = self.wal.vec_updates.get(&id) {
+                            uq.dot(&qvec)
+                        } else {
+                            let hs = slot * hdim;
+                            let h_slice = &hot.head_data[hs..hs + hc];
+                            let mut s = dot_i8_i32(h_slice, &q_pref[..hc]);
+                            let mut v_sq: i64 = h_slice.iter().map(|&x| i64::from(x) * i64::from(x)).sum();
+                            if tc > 0 && tdim > 0 {
+                                let ts = slot * tdim;
+                                let t_slice = &hot.tail_data[ts..ts + tc];
+                                s += dot_i8_i32(t_slice, &q_pref[hc..common]);
+                                v_sq += t_slice.iter().map(|&x| i64::from(x) * i64::from(x)).sum::<i64>();
+                            }
+                            let denom = (v_sq as f64).sqrt() * q_norm;
+                            if denom > 1e-12 { (f64::from(s) / denom).clamp(-1.0, 1.0) } else { 0.0 }
+                        };
+                        top.push((id, cos));
+                    }
+                    top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                    top.truncate(k);
+                    raw_dense.extend(top);
+                }
             }
 
             // Flat CSR BM25 (zero HashMap build!)
@@ -861,14 +945,15 @@ impl MemoryStore {
             if self.wal.removed.contains(&id) {
                 continue;
             }
-            if !q.data.is_empty() && q.data.len() == qvec.data.len() {
+            if !q.data.is_empty() && !qvec.data.is_empty() {
                 raw_dense.push((id, q.dot(&qvec)));
             }
         }
         raw_dense.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
         raw_dense.truncate(64);
 
-        for (id, sc) in self.wal.insert_index.search_bm25(query) {
+        let total_corpus_n = self.hot.as_ref().map_or(0, |h| h.meta.len()) + self.wal.inserts.len();
+        for (id, sc) in self.wal.insert_index.search_bm25_with_corpus_n(query, total_corpus_n) {
             if !self.wal.removed.contains(&id) {
                 bm25_by_id.insert(id, sc);
             }
@@ -878,8 +963,12 @@ impl MemoryStore {
             return Ok(Recall::default());
         }
 
-        let desc_cos: Vec<f64> = raw_dense.iter().map(|x| x.1).collect();
-        let dstats = compute_dense_stats(&desc_cos, self.cfg.cosine_floor);
+        let dstats = if bg_samples.len() >= 16 {
+            compute_dense_stats_from_samples(&bg_samples, self.cfg.cosine_floor)
+        } else {
+            let desc_cos: Vec<f64> = raw_dense.iter().map(|x| x.1).collect();
+            compute_dense_stats(&desc_cos, self.cfg.cosine_floor)
+        };
         let contrastive = |cos: f64| -> f64 {
             dstats.activate(cos, self.cfg.min_dense_margin, self.cfg.min_dense_z)
         };
@@ -922,7 +1011,7 @@ impl MemoryStore {
                         .map(|&s| (s, (self.cfg.w_dense * dc + self.cfg.w_lexical * l).clamp(0.0, 1.0)))
                 })
                 .collect();
-            for (slot, sc) in hot.csr.spread_graph_slots(&q_ents, &seed_slots, &alive_slots) {
+            for (slot, sc) in hot.csr.spread_graph_slots(&[], &seed_slots, &alive_slots) {
                 graph_act.insert(hot.meta[slot as usize].id, sc);
             }
         }
@@ -931,7 +1020,7 @@ impl MemoryStore {
             .take(8)
             .map(|&(id, dc, l)| (id, (self.cfg.w_dense * dc + self.cfg.w_lexical * l).clamp(0.0, 1.0)))
             .collect();
-        for (id, sc) in self.wal.insert_index.spread_graph(&q_ents, &wal_seeds) {
+        for (id, sc) in self.wal.insert_index.spread_graph(&[], &wal_seeds) {
             if !self.wal.removed.contains(&id) {
                 graph_act.entry(id).and_modify(|v| *v = v.max(sc)).or_insert(sc);
             }
@@ -948,15 +1037,13 @@ impl MemoryStore {
         }
 
         // Score candidates using ONLY fixed-stride PackedMeta (zero Cold Arena reads yet!)
-        let ns_hash_q = if namespace.is_empty() { 0 } else { fnv1a_64(normalize_ns(namespace).as_bytes()) };
-        let global_hash = fnv1a_64(b"global");
         let mut prelim: Vec<(u64, f64, f64, f64, f64, f64, bool)> = Vec::new();
         let mut seen: HashSet<u64> = HashSet::new();
         for id in base_scores.iter().map(|x| x.0).chain(graph_act.keys().copied()) {
             if !seen.insert(id) || self.wal.removed.contains(&id) {
                 continue;
             }
-            let Some((ns_h, persp, _enc, _kind, last_recall, stability)) = self.meta_tuple(id) else {
+            let Some((persp, _enc, _kind, last_recall, stability)) = self.meta_tuple(id) else {
                 continue;
             };
             let s = self.clamp_s(stability, persp);
@@ -971,11 +1058,6 @@ impl MemoryStore {
             let l = *bm25_by_id.get(&id).unwrap_or(&0.0);
             let g = *graph_act.get(&id).unwrap_or(&0.0);
             let rel = hybrid_relevance(self.cfg.w_dense, self.cfg.w_lexical, self.cfg.w_graph, d, l, g);
-            let ns_w = if namespace.is_empty() || ns_h == ns_hash_q || ns_h == global_hash {
-                1.0
-            } else {
-                self.cfg.cross_ns_weight
-            };
             let is_sup = !historical
                 && (wal_sup.contains(&id)
                     || self.hot.as_ref().is_some_and(|h| {
@@ -985,7 +1067,7 @@ impl MemoryStore {
                     }));
             let damp = if is_sup { self.cfg.conflict_damp } else { 1.0 };
             let persp_w = self.cfg.perspective_weights[persp as usize];
-            let score = rel * ns_w * persp_w * (self.cfg.alpha + (1.0 - self.cfg.alpha) * r) * damp;
+            let score = rel * persp_w * (self.cfg.alpha + (1.0 - self.cfg.alpha) * r) * damp;
             if score >= self.cfg.min_score {
                 prelim.push((id, score, d, l, g, r, is_sup));
             }
@@ -1003,7 +1085,6 @@ impl MemoryStore {
             }
             candidates.push(Recalled {
                 id,
-                namespace: t.namespace,
                 perspective: t.perspective,
                 encoding: t.encoding,
                 kind: t.kind,
@@ -1081,8 +1162,30 @@ impl MemoryStore {
         Ok(())
     }
 
-    /// Loads full in-memory `OneMemory` snapshot + WAL (for `dream()` or `compact()`).
-    pub fn materialize(&mut self) -> Result<OneMemory, String> {
+    /// Computes finite human retrievability `R(t) = 2^(-max(0, dt)/S)` for a trace at `now`.
+    #[inline]
+    pub fn retrievability(&self, t: &Trace, now: f64) -> f64 {
+        let s = self.clamp_s(t.stability, t.perspective);
+        retrievability_finite(s, t.last_recall, now)
+    }
+
+    /// Returns the vector dimension currently stored (0 if empty / lexical-only).
+    pub fn dim(&self) -> usize {
+        if let Some(hdr) = self.header
+            && hdr.dim > 0
+        {
+            return hdr.dim as usize;
+        }
+        self.wal
+            .inserts
+            .values()
+            .map(|(_, q)| q.data.len())
+            .find(|&d| d > 0)
+            .unwrap_or(0)
+    }
+
+    /// Loads internal staging engine from snapshot + WAL (for `dream()`, `undo()`, or `compact()`).
+    pub(crate) fn materialize(&mut self) -> Result<OneMemory, String> {
         let mut eng = OneMemory::new(self.cfg.clone())?;
         eng.set_defaults(self.default_tz.clone(), self.default_model_id.clone());
         eng.next_id = self.next_id;
@@ -1116,25 +1219,7 @@ impl MemoryStore {
     pub fn compact(&mut self, now: f64) -> Result<Vec<u64>, String> {
         let mut eng = self.materialize()?;
         let mut evicted = eng.prune_decayed(now);
-        // Enforce soft capacity caps cleanly during compaction
-        let cutoff = (now - self.cfg.grace_period) as i64;
-        while eng.implicit_len() > self.cfg.implicit_cap || eng.len() > self.cfg.capacity {
-            let only_imp = eng.implicit_len() > self.cfg.implicit_cap;
-            let victim = eng
-                .traces
-                .values()
-                .filter(|t| !only_imp || t.encoding == EncodingMode::Implicit)
-                .filter(|t| t.created_at <= cutoff || eng.len() > self.cfg.capacity)
-                .min_by(|a, b| {
-                    let ka = log_strength(eng.clamp_stability(a.stability, a.perspective), a.last_recall, now);
-                    let kb = log_strength(eng.clamp_stability(b.stability, b.perspective), b.last_recall, now);
-                    ka.total_cmp(&kb).then_with(|| a.id.cmp(&b.id))
-                })
-                .map(|t| t.id);
-            let Some(vid) = victim else { break };
-            eng.remove_trace(vid);
-            evicted.push(vid);
-        }
+        evicted.extend(eng.evict_soft_dual_tier(0, EncodingMode::Explicit, now));
         self.write_snapshot_from_engine(&eng)?;
         Ok(evicted)
     }
@@ -1177,8 +1262,22 @@ impl MemoryStore {
         Ok(rep)
     }
 
+    /// Reverts a single `dream()` consolidation report and persists atomically.
+    pub fn undo(&mut self, report: &ConsolidationReport) -> Result<(), String> {
+        let mut eng = self.materialize()?;
+        eng.undo(report);
+        self.write_snapshot_from_engine(&eng)
+    }
+
+    /// Reverts a batch of `dream()` consolidation reports in reverse order and persists atomically.
+    pub fn undo_all(&mut self, reports: &[ConsolidationReport]) -> Result<(), String> {
+        let mut eng = self.materialize()?;
+        eng.undo_all(reports);
+        self.write_snapshot_from_engine(&eng)
+    }
+
     /// Writes a complete sectioned `LOM1` snapshot atomically (`.tmp` -> `rename`) and clears WAL.
-    pub fn write_snapshot_from_engine(&mut self, eng: &OneMemory) -> Result<(), String> {
+    pub(crate) fn write_snapshot_from_engine(&mut self, eng: &OneMemory) -> Result<(), String> {
         let tmp = self.path.with_extension("lom1.tmp");
         let mut ordered: Vec<&Trace> = eng.traces.values().collect();
         ordered.sort_unstable_by_key(|t| t.id);
@@ -1204,7 +1303,6 @@ impl MemoryStore {
                 labile_count += 1;
             }
             let a_off = arena.len() as u64;
-            write_str_vec(&mut arena, &t.namespace);
             write_str_vec(&mut arena, &t.text);
             write_str_vec(&mut arena, &t.tz);
             write_str_vec(&mut arena, &t.model_id);
@@ -1215,8 +1313,7 @@ impl MemoryStore {
             let a_len = (arena.len() as u64 - a_off) as u32;
             metas.push(PackedMeta {
                 id: t.id,
-                ns_hash: fnv1a_64(t.namespace.as_bytes()),
-                ns_text_hash: hash_ns_text(&t.namespace, &t.text),
+                text_hash: hash_text(&t.text),
                 model_hash: fnv1a_64(t.model_id.as_bytes()),
                 arena_off: a_off,
                 arena_len: a_len,
@@ -1296,11 +1393,19 @@ impl MemoryStore {
             w.flush().map_err(|e| e.to_string())?;
         }
         self.snap_file = None; // Release handle before Windows atomic rename!
-        fs::rename(&tmp, &self.path).map_err(|e| e.to_string())?;
-        let _ = fs::remove_file(&self.wal_path);
+        self.wal_file = None; // Release WAL handle before Windows remove!
+        if let Err(e) = fs::rename(&tmp, &self.path) {
+            self.snap_file = File::open(&self.path).ok();
+            return Err(e.to_string());
+        }
+        match fs::remove_file(&self.wal_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
 
         self.header = Some(hdr);
-        self.snap_file = File::open(&self.path).ok();
+        self.snap_file = Some(File::open(&self.path).map_err(|e| e.to_string())?);
         self.next_id = hdr.next_id;
         self.wal = WalOverlay::default();
         self.hot = None; // Lazy-load on next search
@@ -1375,10 +1480,9 @@ impl MemoryStore {
         Ok(())
     }
 
-    fn meta_tuple(&self, id: u64) -> Option<(u64, Perspective, EncodingMode, MemoryKind, i64, f64)> {
+    fn meta_tuple(&self, id: u64) -> Option<(Perspective, EncodingMode, MemoryKind, i64, f64)> {
         if let Some((t, _)) = self.wal.inserts.get(&id) {
             return Some((
-                fnv1a_64(t.namespace.as_bytes()),
                 t.perspective,
                 t.encoding,
                 t.kind,
@@ -1390,9 +1494,9 @@ impl MemoryStore {
         let &slot = hot.id_to_slot.get(&id)?;
         let m = hot.meta[slot as usize];
         if let Some(p) = self.wal.patches.get(&id) {
-            Some((m.ns_hash, p.perspective, p.encoding, p.kind, p.last_recall, p.stability))
+            Some((p.perspective, p.encoding, p.kind, p.last_recall, p.stability))
         } else {
-            Some((m.ns_hash, m.perspective(), m.encoding(), m.kind(), m.last_recall, m.stability))
+            Some((m.perspective(), m.encoding(), m.kind(), m.last_recall, m.stability))
         }
     }
 
@@ -1455,8 +1559,11 @@ impl MemoryStore {
         let (Some(hdr), Some(hot)) = (self.header, &self.hot) else {
             return 0.0;
         };
-        if hdr.dim as usize != q.data.len() || hdr.dim == 0 {
+        if hdr.dim == 0 || q.data.is_empty() {
             return 0.0;
+        }
+        if hdr.dim as usize != q.data.len() {
+            return self.quant_in_ram(id).map_or(0.0, |v| v.dot(q));
         }
         let Some(&slot) = hot.id_to_slot.get(&id) else { return 0.0 };
         let slot = slot as usize;
@@ -1471,9 +1578,9 @@ impl MemoryStore {
         (f64::from(sum) * f64::from(hot.scales[slot]) * f64::from(q.scale)).clamp(-1.0, 1.0)
     }
 
-    fn find_exact_id(&mut self, ns: &str, clean: &str, nth: u64) -> Result<Option<u64>, String> {
+    fn find_exact_id(&mut self, clean: &str, th: u64) -> Result<Option<u64>, String> {
         for (&id, (t, _)) in &self.wal.inserts {
-            if !self.wal.removed.contains(&id) && t.namespace == ns && t.text == clean {
+            if !self.wal.removed.contains(&id) && t.text == clean {
                 return Ok(Some(id));
             }
         }
@@ -1484,14 +1591,13 @@ impl MemoryStore {
         let mut candidates = Vec::new();
         if let Some(hot) = &self.hot {
             for m in &hot.meta {
-                if m.ns_text_hash == nth && !self.wal.removed.contains(&m.id) && !self.wal.inserts.contains_key(&m.id) {
+                if m.text_hash == th && !self.wal.removed.contains(&m.id) && !self.wal.inserts.contains_key(&m.id) {
                     candidates.push(m.id);
                 }
             }
         }
         for id in candidates {
             if let Some(t) = self.get(id)?
-                && t.namespace == ns
                 && t.text == clean
             {
                 return Ok(Some(id));
@@ -1500,13 +1606,13 @@ impl MemoryStore {
         Ok(None)
     }
 
-    fn nearest_in_namespace(&mut self, ns: &str, qvec: &QuantVec) -> Result<Option<(u64, f64)>, String> {
+    fn nearest_trace(&mut self, qvec: &QuantVec) -> Result<Option<(u64, f64)>, String> {
         if qvec.data.is_empty() {
             return Ok(None);
         }
         let mut best: Option<(u64, f64)> = None;
-        for (&id, (t, q)) in &self.wal.inserts {
-            if self.wal.removed.contains(&id) || t.namespace != ns || q.data.len() != qvec.data.len() {
+        for (&id, (_, q)) in &self.wal.inserts {
+            if self.wal.removed.contains(&id) || q.data.is_empty() {
                 continue;
             }
             let c = q.dot(qvec);
@@ -1519,7 +1625,6 @@ impl MemoryStore {
         {
             self.ensure_hot()?;
             if let Some(hot) = &self.hot {
-                let ns_h = fnv1a_64(ns.as_bytes());
                 let hdim = hdr.head_dim as usize;
                 let tdim = hdr.tail_dim as usize;
                 let q_head = &qvec.data[..hdim];
@@ -1529,7 +1634,7 @@ impl MemoryStore {
                 let mut best_unscaled = best.map_or(f32::NEG_INFINITY, |(_, c)| (c / sq) as f32);
 
                 for (slot, m) in hot.meta.iter().enumerate() {
-                    if m.ns_hash != ns_h || self.wal.removed.contains(&m.id) || self.wal.inserts.contains_key(&m.id) {
+                    if self.wal.removed.contains(&m.id) || self.wal.inserts.contains_key(&m.id) {
                         continue;
                     }
                     let u = if let Some((_, uq)) = self.wal.vec_updates.get(&m.id) {
@@ -1597,7 +1702,6 @@ impl MemoryStore {
     fn append_insert(&mut self, t: &Trace, q: &QuantVec) -> Result<(), String> {
         let mut p = Vec::with_capacity(128 + t.text.len() + q.data.len());
         p.extend_from_slice(&t.id.to_le_bytes());
-        write_str_vec(&mut p, &t.namespace);
         write_str_vec(&mut p, &t.text);
         write_str_vec(&mut p, &t.tz);
         write_str_vec(&mut p, &t.model_id);
@@ -1613,7 +1717,7 @@ impl MemoryStore {
         p.extend_from_slice(&q.scale.to_le_bytes());
         p.extend_from_slice(&(q.data.len() as u32).to_le_bytes());
         p.extend(q.data.iter().map(|&x| x as u8));
-        append_wal_frame(&self.wal_path, 1, &p)?;
+        self.append_wal_frame(1, &p)?;
         self.wal.op_count += 1;
         self.wal.removed.remove(&t.id);
         self.wal.insert_index.add(t.id, &t.text, &t.entities);
@@ -1632,7 +1736,7 @@ impl MemoryStore {
         ]);
         p.extend_from_slice(&patch.last_recall.to_le_bytes());
         p.extend_from_slice(&patch.stability.to_le_bytes());
-        append_wal_frame(&self.wal_path, 2, &p)?;
+        self.append_wal_frame(2, &p)?;
         self.wal.op_count += 1;
         if let Some((t, _)) = self.wal.inserts.get_mut(&id) {
             apply_patch(t, &patch);
@@ -1643,7 +1747,7 @@ impl MemoryStore {
     }
 
     fn append_remove(&mut self, id: u64) -> Result<(), String> {
-        append_wal_frame(&self.wal_path, 3, &id.to_le_bytes())?;
+        self.append_wal_frame(3, &id.to_le_bytes())?;
         self.wal.op_count += 1;
         self.wal.inserts.remove(&id);
         self.wal.insert_index.remove(id);
@@ -1651,6 +1755,44 @@ impl MemoryStore {
         self.wal.vec_updates.remove(&id);
         self.wal.removed.insert(id);
         Ok(())
+    }
+
+    fn append_wal_frame(&mut self, op: u8, payload: &[u8]) -> Result<(), String> {
+        if self.wal_file.is_none() {
+            let valid_magic = File::open(&self.wal_path)
+                .ok()
+                .and_then(|mut f| {
+                    let mut m = [0u8; 4];
+                    f.read_exact(&mut m).ok().map(|()| &m == WAL_MAGIC)
+                })
+                .unwrap_or(false);
+            let f = if valid_magic {
+                OpenOptions::new()
+                    .append(true)
+                    .open(&self.wal_path)
+                    .map_err(|e| e.to_string())?
+            } else {
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&self.wal_path)
+                    .map_err(|e| e.to_string())?;
+                f.write_all(WAL_MAGIC).map_err(|e| e.to_string())?;
+                f
+            };
+            self.wal_file = Some(f);
+        }
+        let body_len = (1 + payload.len()) as u32;
+        let mut frame = Vec::with_capacity(9 + payload.len());
+        frame.extend_from_slice(&body_len.to_le_bytes());
+        frame.extend_from_slice(&[0u8; 4]); // CRC placeholder
+        frame.push(op);
+        frame.extend_from_slice(payload);
+        let sum = crc32(&frame[8..]);
+        frame[4..8].copy_from_slice(&sum.to_le_bytes());
+        let f = self.wal_file.as_mut().unwrap();
+        f.write_all(&frame).map_err(|e| e.to_string())
     }
 }
 
@@ -1664,12 +1806,14 @@ fn apply_patch(t: &mut Trace, p: &StatePatch) {
 }
 
 fn read_cold_trace(f: &mut File, hdr: &SnapHeader, m: &PackedMeta) -> Result<Trace, String> {
+    if m.arena_len > 16 * 1024 * 1024 {
+        return Err("corrupt snapshot: cold trace arena_len exceeds 16 MiB".into());
+    }
     f.seek(SeekFrom::Start(hdr.off_arena + m.arena_off))
         .map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; m.arena_len as usize];
     f.read_exact(&mut buf).map_err(|e| e.to_string())?;
     let mut cur = &buf[..];
-    let namespace = read_str_slice(&mut cur)?;
     let text = read_str_slice(&mut cur)?;
     let tz = read_str_slice(&mut cur)?;
     let model_id = read_str_slice(&mut cur)?;
@@ -1680,7 +1824,6 @@ fn read_cold_trace(f: &mut File, hdr: &SnapHeader, m: &PackedMeta) -> Result<Tra
     }
     Ok(Trace {
         id: m.id,
-        namespace,
         text,
         perspective: m.perspective(),
         encoding: m.encoding(),
@@ -1694,27 +1837,6 @@ fn read_cold_trace(f: &mut File, hdr: &SnapHeader, m: &PackedMeta) -> Result<Tra
         supersedes: (m.supersedes != 0).then_some(m.supersedes),
         model_id,
     })
-}
-
-fn append_wal_frame(wal_path: &Path, op: u8, payload: &[u8]) -> Result<(), String> {
-    let need_header = !wal_path.exists() || fs::metadata(wal_path).map_or(true, |m| m.len() == 0);
-    let mut f = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(wal_path)
-        .map_err(|e| e.to_string())?;
-    if need_header {
-        f.write_all(WAL_MAGIC).map_err(|e| e.to_string())?;
-    }
-    let body_len = (1 + payload.len()) as u32;
-    let mut crc_input = Vec::with_capacity(body_len as usize);
-    crc_input.push(op);
-    crc_input.extend_from_slice(payload);
-    let sum = crc32(&crc_input);
-    f.write_all(&body_len.to_le_bytes()).map_err(|e| e.to_string())?;
-    f.write_all(&sum.to_le_bytes()).map_err(|e| e.to_string())?;
-    f.write_all(&crc_input).map_err(|e| e.to_string())?;
-    f.flush().map_err(|e| e.to_string())
 }
 
 fn replay_wal(wal_path: &Path, wal: &mut WalOverlay, next_id: &mut u64) -> Result<(), String> {
@@ -1745,7 +1867,6 @@ fn replay_wal(wal_path: &Path, wal: &mut WalOverlay, next_id: &mut u64) -> Resul
             1 => {
                 // Insert
                 let Ok(id) = read_u64_slice(&mut cur) else { break };
-                let Ok(namespace) = read_str_slice(&mut cur) else { break };
                 let Ok(text) = read_str_slice(&mut cur) else { break };
                 let Ok(tz) = read_str_slice(&mut cur) else { break };
                 let Ok(model_id) = read_str_slice(&mut cur) else { break };
@@ -1782,7 +1903,6 @@ fn replay_wal(wal_path: &Path, wal: &mut WalOverlay, next_id: &mut u64) -> Resul
                 }
                 let t = Trace {
                     id,
-                    namespace,
                     text,
                     perspective: Perspective::from_u8(flags[0]),
                     encoding: EncodingMode::from_u8(flags[1]),

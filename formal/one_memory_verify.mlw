@@ -9,8 +9,43 @@
    7. DualTierSoftEviction & ConsolidationUndoIdentity
 *)
 
+module RealDivLemmas
+  use real.Real
+
+  let lemma div_mono_le (a b s: real)
+    requires { s > 0.0 /\ a <= b }
+    ensures  { a / s <= b / s }
+  = assert { (a / s) * s = a };
+    assert { (b / s) * s = b };
+    if a / s > b / s then assert { (a / s - b / s) * s > 0.0 }
+
+  let lemma div_denom_lt (dt s1 s2: real)
+    requires { dt > 0.0 /\ 0.0 < s1 < s2 }
+    ensures  { dt / s2 < dt / s1 }
+  = assert { (dt / s1) * s1 = dt };
+    assert { (dt / s2) * s2 = dt };
+    if dt / s2 >= dt / s1 then assert { (dt / s2) * s2 > (dt / s1) * s1 }
+
+  let lemma mul_div_cancel (s x: real)
+    requires { s > 0.0 }
+    ensures  { (s * x) / s = x }
+  = assert { ((s * x) / s) * s = s * x }
+
+  let lemma div_self (d: real)
+    requires { d > 0.0 }
+    ensures  { d / d = 1.0 }
+  = assert { (d / d) * d = d }
+
+  let lemma div_pos (a b: real)
+    requires { a > 0.0 /\ b > 0.0 }
+    ensures  { a / b > 0.0 }
+  = assert { (a / b) * b = a };
+    if a / b <= 0.0 then assert { (a / b) * b <= 0.0 }
+end
+
 module FiniteHumanDecay
   use real.Real
+  use RealDivLemmas
 
   function max_r (a b: real) : real = if a >= b then a else b
 
@@ -58,11 +93,19 @@ module FiniteHumanDecay
       retrievability s_low dt < retrievability s_high dt
 
   (* Eventual Finite Decay: NO memory (not even Invariant!) is immortal *)
-  goal eventual_finite_decay:
-    forall s eps: real.
-      s >= 1.0 -> 0.0 < eps < 1.0 ->
-      let dt = s * (1.0 - log2 eps) in
-      dt > 0.0 /\ retrievability s dt < eps
+  let lemma eventual_finite_decay (s eps: real)
+    requires { s >= 1.0 /\ 0.0 < eps < 1.0 }
+    ensures  { let dt = s * (1.0 - log2 eps) in dt > 0.0 /\ retrievability s dt < eps }
+  = assert { log2 eps < log2 1.0 };
+    let dt = s * (1.0 - log2 eps) in
+    assert { 1.0 - log2 eps > 1.0 };
+    assert { dt > 0.0 };
+    mul_div_cancel s (1.0 - log2 eps);
+    assert { max_r 0.0 dt = dt };
+    assert { - (dt / s) = log2 eps - 1.0 };
+    assert { - (dt / s) < log2 eps };
+    assert { exp2 (- (dt / s)) < exp2 (log2 eps) };
+    assert { exp2 (log2 eps) = eps }
 
   (* Log-space eviction exact order equivalence: zero exp2(), immune to f64 underflow *)
   goal log_strength_order_equivalence:
@@ -129,6 +172,13 @@ module ContrastiveActivationAndConflictFreshness
     forall cos cos_bg cos_top: real.
       0.0 <= contrastive cos cos_bg cos_top <= 1.0
 
+  let lemma div_mono_le_c (a b s: real)
+    requires { s > 0.0 /\ a <= b }
+    ensures  { a / s <= b / s }
+  = assert { (a / s) * s = a };
+    assert { (b / s) * s = b };
+    if a / s > b / s then assert { (a / s - b / s) * s > 0.0 }
+
   goal contrastive_monotone:
     forall c1 c2 bg top: real.
       c1 <= c2 -> contrastive c1 bg top <= contrastive c2 bg top
@@ -193,6 +243,7 @@ end
 
 module AntiIntrusionSnrGate
   use real.Real
+  use RealDivLemmas
 
   function snr_dense (c eff_bg sigma_bg min_margin min_z: real) : real =
     if c <= eff_bg then 0.0
@@ -210,12 +261,29 @@ module AntiIntrusionSnrGate
       (c - eff_bg < min_margin \/ (c - eff_bg) / sigma_bg < min_z) ->
       snr_dense c eff_bg sigma_bg min_margin min_z = 0.0
 
-  (* Saturating BM25 `raw / (raw + k)` is strictly bounded in [0, 1) and monotone *)
-  goal bm25_saturation_bounded_and_monotone:
-    forall r1 r2 k: real.
-      k > 0.0 ->
-      0.0 <= r1 <= r2 ->
-      0.0 <= r1 / (r1 + k) <= r2 / (r2 + k) < 1.0
+  let lemma sat_complement (r k: real)
+    requires { k > 0.0 /\ r >= 0.0 }
+    ensures  { r / (r + k) = 1.0 - k / (r + k) }
+  = let d = r + k in
+    assert { r / d + k / d = d / d };
+    div_self d
+
+  let lemma bm25_sat_bounds (r k: real)
+    requires { k > 0.0 /\ r >= 0.0 }
+    ensures  { 0.0 <= r / (r + k) < 1.0 }
+  = let d = r + k in
+    div_mono_le 0.0 r d;
+    assert { 0.0 / d = 0.0 };
+    sat_complement r k;
+    div_pos k d
+
+  (* Saturating BM25 `raw / (raw + k)` is strictly monotone *)
+  let lemma bm25_sat_mono (r1 r2 k: real)
+    requires { k > 0.0 /\ 0.0 <= r1 < r2 }
+    ensures  { r1 / (r1 + k) < r2 / (r2 + k) }
+  = sat_complement r1 k;
+    sat_complement r2 k;
+    div_denom_lt k (r1 + k) (r2 + k)
 
   (* Zero-signal small talk (d = 0, l < 0.50 with cov-damped l <= 0.20, g = 0) never exceeds min_score = 0.22 *)
   goal small_talk_silence_guarantee:

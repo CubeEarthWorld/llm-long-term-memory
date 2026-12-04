@@ -15,7 +15,6 @@ Rules:\n\
 #[derive(Clone, Debug, PartialEq)]
 pub struct DreamMember {
     pub id: String,
-    pub namespace: String,
     pub perspective: String,
     pub text: String,
     pub local_time: String,
@@ -38,7 +37,6 @@ impl DreamRequest {
             .map(|m| {
                 json!({
                     "id": m.id,
-                    "namespace": m.namespace,
                     "perspective": m.perspective,
                     "text": m.text,
                     "time": m.local_time,
