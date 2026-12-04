@@ -10,6 +10,11 @@ use std::io::{Read, Write};
 
 const K1: f64 = 1.2;
 const B: f64 = 0.75;
+/// Saturating BM25 half-point and minimum raw evidence floor (prevents 1-token accidental noise inflation).
+const BM25_SAT_K: f64 = 4.5;
+const BM25_MIN_RAW: f64 = 2.0;
+const GRAPH_SAT_K: f64 = 1.2;
+const GRAPH_MIN_SEED_ACT: f64 = 0.25;
 
 #[inline]
 pub fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -21,9 +26,26 @@ pub fn fnv1a_64(bytes: &[u8]) -> u64 {
     h
 }
 
-/// Zero-String-allocation stack tokenizer emitting 64-bit FNV-1a term hashes + rare-ID boost flags.
-/// Handles ASCII identifiers/numbers/versions, English stopword filtering, and CJK bigrams.
-pub fn tokenize_hashes(text: &str, out: &mut Vec<(u64, bool)>) {
+/// Token class weight encoded cleanly in a `u8` tag (zero allocation):
+/// - `0`: mixed hiragana boundary bigram (e.g. `時の`, `入れ` — low weight `0.30` to prevent particle intrusions)
+/// - `1`: standard content token (ASCII word, kanji+kanji, katakana+katakana — weight `1.0`)
+/// - `2`: rare identifier/code token (digits, `_`/`-`/`::`, CamelCase — weight `1.60`)
+const TOK_MIXED: u8 = 0;
+const TOK_CONTENT: u8 = 1;
+const TOK_RARE: u8 = 2;
+
+#[inline]
+fn token_weight(kind: u8) -> f64 {
+    match kind {
+        TOK_RARE => 1.60,
+        TOK_CONTENT => 1.0,
+        _ => 0.30,
+    }
+}
+
+/// Zero-String-allocation stack tokenizer emitting 64-bit FNV-1a term hashes + token class tag.
+/// Handles ASCII identifiers/numbers/versions, English stopword filtering, and script-aware CJK bigrams.
+pub fn tokenize_hashes(text: &str, out: &mut Vec<(u64, u8)>) {
     out.clear();
     let mut ascii_buf = [0u8; 64];
     let mut alen = 0usize;
@@ -31,12 +53,12 @@ pub fn tokenize_hashes(text: &str, out: &mut Vec<(u64, bool)>) {
     let mut has_digit = false;
     let mut has_sep = false;
 
-    let flush_ascii = |buf: &[u8; 64], len: &mut usize, hu: &mut bool, hd: &mut bool, hs: &mut bool, out: &mut Vec<(u64, bool)>| {
+    let flush_ascii = |buf: &[u8; 64], len: &mut usize, hu: &mut bool, hd: &mut bool, hs: &mut bool, out: &mut Vec<(u64, u8)>| {
         if *len >= 2 {
             let slice = &buf[..*len];
             if !is_stopword(slice) {
-                let is_rare = *hd || *hs || (*hu && *len >= 3);
-                out.push((fnv1a_64(slice), is_rare));
+                let kind = if *hd || *hs || (*hu && *len >= 3) { TOK_RARE } else { TOK_CONTENT };
+                out.push((fnv1a_64(slice), kind));
             }
         }
         *len = 0;
@@ -63,11 +85,14 @@ pub fn tokenize_hashes(text: &str, out: &mut Vec<(u64, bool)>) {
         } else {
             flush_ascii(&ascii_buf, &mut alen, &mut has_upper, &mut has_digit, &mut has_sep, out);
             if is_cjk(c) {
-                if let Some(p) = prev_cjk {
+                if let Some(p) = prev_cjk
+                    && !(is_hiragana(p) && is_hiragana(c))
+                {
                     let mut b = [0u8; 8];
                     let l1 = p.encode_utf8(&mut b[..4]).len();
                     let l2 = c.encode_utf8(&mut b[l1..l1 + 4]).len();
-                    out.push((fnv1a_64(&b[..l1 + l2]), false));
+                    let kind = if is_hiragana(p) || is_hiragana(c) { TOK_MIXED } else { TOK_CONTENT };
+                    out.push((fnv1a_64(&b[..l1 + l2]), kind));
                 }
                 prev_cjk = Some(c);
             } else {
@@ -76,6 +101,11 @@ pub fn tokenize_hashes(text: &str, out: &mut Vec<(u64, bool)>) {
         }
     }
     flush_ascii(&ascii_buf, &mut alen, &mut has_upper, &mut has_digit, &mut has_sep, out);
+}
+
+#[inline]
+fn is_hiragana(c: char) -> bool {
+    matches!(c as u32, 0x3040..=0x309F)
 }
 
 #[inline]
@@ -173,7 +203,7 @@ impl HybridIndex {
         self.add_fresh_with_buf(id, text, entities, &mut buf);
     }
 
-    pub fn add_fresh_with_buf(&mut self, id: u64, text: &str, entities: &[String], tok_buf: &mut Vec<(u64, bool)>) {
+    pub fn add_fresh_with_buf(&mut self, id: u64, text: &str, entities: &[String], tok_buf: &mut Vec<(u64, u8)>) {
         tokenize_hashes(text, tok_buf);
         let len = tok_buf.len() as u32;
         self.total_len += u64::from(len);
@@ -232,7 +262,9 @@ impl HybridIndex {
         }
     }
 
-    /// Returns normalized BM25 scores in `(0, 1]` keyed by trace ID.
+    /// Returns calibrated BM25 scores in `(0, 1]` keyed by trace ID.
+    /// Applies saturation (`raw / (raw + BM25_SAT_K)`) AND query-coverage damping (except rare IDs)
+    /// so matching 1 incidental word ("ルール") in an unrelated sentence never causes intrusion.
     pub fn search_bm25(&self, query: &str) -> HashMap<u64, f64> {
         let n = self.doc_len.len() as f64;
         if n == 0.0 {
@@ -244,27 +276,34 @@ impl HybridIndex {
             return HashMap::new();
         }
         let avgdl = (self.total_len as f64 / n).max(1.0);
-        let mut raw: HashMap<u64, f64> = HashMap::new();
+        // (raw_bm25, matched_q_weight, has_rare_hit)
+        let mut raw: HashMap<u64, (f64, f64, bool)> = HashMap::new();
         let mut seen = HashSet::new();
-        for (h, is_rare) in qtoks {
+        let mut total_q_w = 0.0f64;
+        for (h, kind) in qtoks {
             if !seen.insert(h) {
                 continue;
             }
+            let boost = token_weight(kind);
+            total_q_w += boost;
             let Some(list) = self.postings.get(&h) else { continue };
             let df = list.len() as f64;
             let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.0);
-            let boost = if is_rare { 1.45 } else { 1.0 };
+            let is_rare = kind == TOK_RARE;
             for &(doc, tf_u16) in list {
                 let tf = f64::from(tf_u16);
                 let dl = f64::from(*self.doc_len.get(&doc).unwrap_or(&1));
                 let s = idf * boost * (tf * (K1 + 1.0)) / (tf + K1 * (1.0 - B + B * dl / avgdl));
-                *raw.entry(doc).or_insert(0.0) += s;
+                let e = raw.entry(doc).or_insert((0.0, 0.0, false));
+                e.0 += s;
+                e.1 += boost;
+                e.2 |= is_rare;
             }
         }
-        normalize_scores(raw)
+        finalize_bm25(raw, total_q_w)
     }
 
-    /// 1-hop entity spreading activation in `[0, 1]` from query entities + top seeds.
+    /// 1-hop entity spreading activation in `[0, 1]` from query entities + strong seeds.
     pub fn spread_graph(&self, q_ents: &[String], seeds: &[(u64, f64)]) -> HashMap<u64, f64> {
         let mut raw: HashMap<u64, f64> = HashMap::new();
         for e in q_ents {
@@ -277,7 +316,7 @@ impl HybridIndex {
             }
         }
         for &(seed_id, act) in seeds {
-            if act <= 0.0 {
+            if act < GRAPH_MIN_SEED_ACT {
                 continue;
             }
             if let Some(ents) = self.id_to_ents.get(&seed_id) {
@@ -293,7 +332,7 @@ impl HybridIndex {
                 }
             }
         }
-        normalize_scores(raw)
+        saturate_map(raw, 0.0, GRAPH_SAT_K)
     }
 
     pub fn approx_ram_bytes(&self) -> usize {
@@ -304,15 +343,36 @@ impl HybridIndex {
     }
 }
 
+/// Saturating BM25 with query-coverage damping (rare identifier hits bypass coverage penalty).
 #[inline]
-fn normalize_scores(mut raw: HashMap<u64, f64>) -> HashMap<u64, f64> {
-    let max_s = raw.values().copied().fold(0.0f64, f64::max);
-    if max_s <= 0.0 {
-        return HashMap::new();
+fn finalize_bm25<K: Eq + std::hash::Hash>(raw: HashMap<K, (f64, f64, bool)>, total_q_w: f64) -> HashMap<K, f64> {
+    let denom_q = total_q_w.max(1.0);
+    let mut out = HashMap::with_capacity(raw.len());
+    for (k, (score, matched_w, has_rare)) in raw {
+        if !score.is_finite() || score < BM25_MIN_RAW {
+            continue;
+        }
+        let sat = (score / (score + BM25_SAT_K)).clamp(0.0, 1.0);
+        let cov_factor = if has_rare { 1.0 } else { (matched_w / (denom_q * 0.45)).clamp(0.0, 1.0) };
+        let val = (sat * cov_factor).clamp(0.0, 1.0);
+        if val > 0.0 {
+            out.insert(k, val);
+        }
     }
-    for v in raw.values_mut() {
-        *v = (*v / max_s).clamp(0.0, 1.0);
-    }
+    out
+}
+
+/// Saturating activation `raw / (raw + sat_k)` with noise floor `min_raw`.
+/// Unlike `v / max_s`, a single accidental low-IDF overlap is never inflated to 1.0.
+#[inline]
+fn saturate_map<K: Eq + std::hash::Hash>(mut raw: HashMap<K, f64>, min_raw: f64, sat_k: f64) -> HashMap<K, f64> {
+    raw.retain(|_, v| {
+        if !v.is_finite() || *v < min_raw || *v <= 0.0 {
+            return false;
+        }
+        *v = (*v / (*v + sat_k)).clamp(0.0, 1.0);
+        true
+    });
     raw
 }
 
@@ -441,18 +501,21 @@ impl FlatCsrIndex {
             return HashMap::new();
         }
         let avgdl = (self.total_len as f64 / n).max(1.0);
-        let mut raw: HashMap<u32, f64> = HashMap::new();
+        let mut raw: HashMap<u32, (f64, f64, bool)> = HashMap::new();
         let mut seen = HashSet::new();
-        for (h, is_rare) in qtoks {
+        let mut total_q_w = 0.0f64;
+        for (h, kind) in qtoks {
             if !seen.insert(h) {
                 continue;
             }
+            let boost = token_weight(kind);
+            total_q_w += boost;
             let Ok(idx) = self.term_hashes.binary_search(&h) else { continue };
             let start = self.term_offsets[idx] as usize;
             let end = self.term_offsets[idx + 1] as usize;
             let df = (end - start) as f64;
             let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.0);
-            let boost = if is_rare { 1.45 } else { 1.0 };
+            let is_rare = kind == TOK_RARE;
             for p in start..end {
                 let slot = self.post_slots[p];
                 if !alive.get(slot as usize).copied().unwrap_or(false) {
@@ -461,17 +524,13 @@ impl FlatCsrIndex {
                 let tf = f64::from(self.post_tfs[p]);
                 let dl = f64::from(*self.doc_lens.get(slot as usize).unwrap_or(&1)).max(1.0);
                 let s = idf * boost * (tf * (K1 + 1.0)) / (tf + K1 * (1.0 - B + B * dl / avgdl));
-                *raw.entry(slot).or_insert(0.0) += s;
+                let e = raw.entry(slot).or_insert((0.0, 0.0, false));
+                e.0 += s;
+                e.1 += boost;
+                e.2 |= is_rare;
             }
         }
-        let max_s = raw.values().copied().fold(0.0f64, f64::max);
-        if max_s <= 0.0 {
-            return HashMap::new();
-        }
-        for v in raw.values_mut() {
-            *v = (*v / max_s).clamp(0.0, 1.0);
-        }
-        raw
+        finalize_bm25(raw, total_q_w)
     }
 
     /// 1-hop entity spreading activation directly on flat CSR arrays.
@@ -494,7 +553,7 @@ impl FlatCsrIndex {
             }
         }
         for &(seed, act) in seed_slots {
-            if act <= 0.0 || (seed as usize) + 1 >= self.slot_ent_offsets.len() {
+            if act < GRAPH_MIN_SEED_ACT || (seed as usize) + 1 >= self.slot_ent_offsets.len() {
                 continue;
             }
             let es = self.slot_ent_offsets[seed as usize] as usize;
@@ -512,14 +571,7 @@ impl FlatCsrIndex {
                 }
             }
         }
-        let max_s = raw.values().copied().fold(0.0f64, f64::max);
-        if max_s <= 0.0 {
-            return HashMap::new();
-        }
-        for v in raw.values_mut() {
-            *v = (*v / max_s).clamp(0.0, 1.0);
-        }
-        raw
+        saturate_map(raw, 0.0, GRAPH_SAT_K)
     }
 
     pub fn write_to(&self, w: &mut impl Write) -> std::io::Result<()> {

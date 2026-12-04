@@ -166,6 +166,10 @@ pub struct Config {
     /// incoming writes when capacity is full (default `0.05` ≈ 4.3 half-lives of disuse).
     pub explicit_decay_evict_r: f64,
     pub cosine_floor: f64,
+    /// Minimum cosine excess above background noise mean required for dense activation (anti-intrusion gate).
+    pub min_dense_margin: f64,
+    /// Minimum z-score `(cos - eff_bg) / sigma_bg` above background spread required for dense activation.
+    pub min_dense_z: f64,
     pub alpha: f64,
     pub w_dense: f64,
     pub w_lexical: f64,
@@ -210,6 +214,8 @@ impl Default for Config {
             forget_below_r: 1e-4,
             explicit_decay_evict_r: 0.05,
             cosine_floor: 0.35,
+            min_dense_margin: 0.12,
+            min_dense_z: 3.0,
             alpha: 0.88,
             w_dense: 0.60,
             w_lexical: 0.30,
@@ -232,8 +238,8 @@ impl Default for Config {
             enabled_perspectives: [true, true, true, true],
             perspective_weights: [0.85, 0.90, 0.92, 1.00],
             mmr_lambda: 0.08,
-            min_score: 0.05,
-            relative_score: 0.20,
+            min_score: 0.22,
+            relative_score: 0.45,
             text_max: 512,
             budget_chars: 2048,
             wal_compact_threshold: 256,
@@ -333,6 +339,8 @@ impl Config {
         get_f("forget_below_r", &mut cfg.forget_below_r)?;
         get_f("explicit_decay_evict_r", &mut cfg.explicit_decay_evict_r)?;
         get_f("cosine_floor", &mut cfg.cosine_floor)?;
+        get_f("min_dense_margin", &mut cfg.min_dense_margin)?;
+        get_f("min_dense_z", &mut cfg.min_dense_z)?;
         get_f("alpha", &mut cfg.alpha)?;
         get_f("w_dense", &mut cfg.w_dense)?;
         get_f("w_lexical", &mut cfg.w_lexical)?;
@@ -403,6 +411,8 @@ impl Config {
             self.forget_below_r,
             self.explicit_decay_evict_r,
             self.cosine_floor,
+            self.min_dense_margin,
+            self.min_dense_z,
             self.alpha,
             self.w_dense,
             self.w_lexical,
@@ -431,6 +441,9 @@ impl Config {
         }
         if !(0.0..1.0).contains(&self.cosine_floor) {
             return Err("cosine_floor must be in [0, 1)".into());
+        }
+        if !(0.0..1.0).contains(&self.min_dense_margin) || self.min_dense_z < 0.0 {
+            return Err("min_dense_margin must be in [0, 1) and min_dense_z >= 0".into());
         }
         if !(0.0..=1.0).contains(&self.alpha) || !(0.0..=1.0).contains(&self.cross_ns_weight) {
             return Err("alpha and cross_ns_weight must be in [0, 1]".into());
@@ -544,6 +557,85 @@ pub struct ConsolidationReport {
 struct Exposure {
     activation: f64,
     retrievability: f64,
+}
+
+/// Calibrated background cosine distribution for Signal-to-Noise Contrastive Activation.
+/// Prevents anisotropic dense embeddings from inflating off-topic noise to 1.0 during small talk.
+#[derive(Clone, Copy, Debug)]
+pub struct DenseStats {
+    pub cosine_floor: f64,
+    pub eff_bg: f64,
+    pub sigma_bg: f64,
+    pub adaptive_bg: bool,
+}
+
+/// Estimates query-specific background anisotropy `(mu_bg, sigma_bg)` from the lower half of sorted
+/// descending dense scores (`ranks m/2..m`) when `m >= 16`, so up to `m/2` relevant hits never
+/// pollute the background estimate.
+pub fn compute_dense_stats(desc_cosines: &[f64], cosine_floor: f64) -> DenseStats {
+    if desc_cosines.len() < 16 {
+        return DenseStats {
+            cosine_floor,
+            eff_bg: cosine_floor,
+            sigma_bg: 0.015,
+            adaptive_bg: false,
+        };
+    }
+    let tail = &desc_cosines[desc_cosines.len() / 2..];
+    let n = tail.len() as f64;
+    let mu = tail.iter().copied().sum::<f64>() / n;
+    let var = tail.iter().map(|&x| (x - mu) * (x - mu)).sum::<f64>() / n;
+    let sigma = var.sqrt().max(0.015);
+    DenseStats {
+        cosine_floor,
+        eff_bg: mu.max(cosine_floor),
+        sigma_bg: sigma,
+        adaptive_bg: true,
+    }
+}
+
+impl DenseStats {
+    /// Signal-to-Noise calibrated dense activation in `[0, 1]` (Why3 verified):
+    /// - Rejects random background-cone noise (`margin < min_margin || z < min_z`) to exact `0.0`
+    ///   unless cosine is overwhelmingly strong (`>= 0.85`, e.g. homogeneous single-topic store).
+    /// - Scales genuine outliers by excess over `eff_bg` relative to `(1 - eff_bg)` so multiple
+    ///   relevant memories (`#1..#5`) all stay active without noise inflation.
+    #[inline]
+    pub fn activate(&self, cos: f64, min_margin: f64, min_z: f64) -> f64 {
+        if !cos.is_finite() || cos <= self.eff_bg {
+            return 0.0;
+        }
+        let c = cos.min(1.0);
+        if !self.adaptive_bg {
+            return ((c - self.eff_bg) / (1.0 - self.eff_bg).max(0.10)).clamp(0.0, 1.0);
+        }
+        let margin = c - self.eff_bg;
+        let z = margin / self.sigma_bg;
+        let strong_abs = c >= 0.85;
+        if !strong_abs && (margin < min_margin || z < min_z) {
+            return 0.0;
+        }
+        let excess = (margin / (1.0 - self.eff_bg).max(0.10)).clamp(0.0, 1.0);
+        let z_conf = ((z - (min_z - 1.0).max(0.0)) / 2.5).clamp(0.0, 1.0);
+        let snr = (excess * (0.45 + 0.55 * z_conf) * 1.65).clamp(0.0, 1.0);
+        if strong_abs {
+            let abs_sig = ((c - self.cosine_floor) / (1.0 - self.cosine_floor).max(0.10)).clamp(0.0, 1.0);
+            snr.max(abs_sig)
+        } else {
+            snr
+        }
+    }
+}
+
+/// Monotone bounded hybrid relevance combining dense, saturated BM25, and saturated 1-hop graph.
+/// Strong exact/rare lexical matches (`l >= 0.50`) retain a `0.55 * l` rescue path even if dense
+/// cosine is noisy under high anisotropy (e.g. exact error code lookup), while single weak
+/// accidental token overlaps (`l < 0.50`) cannot override zero dense similarity.
+#[inline]
+pub fn hybrid_relevance(w_dense: f64, w_lexical: f64, w_graph: f64, d: f64, l: f64, g: f64) -> f64 {
+    let base = w_dense * d + w_lexical * l + w_graph * g;
+    let rescue = if l >= 0.50 { 0.55 * l } else { 0.0 };
+    base.max(rescue).clamp(0.0, 1.0)
 }
 
 /// Finite human retrievability curve `R(t) = 2^(-max(0, dt)/S) ∈ (0, 1]` (Why3 verified).
@@ -1191,11 +1283,10 @@ impl Engram {
         let q_ents = extract_entities(query, &[]);
 
         let raw_dense = self.slab.top_k_exact(&qvec, 64);
-        let cos_top = raw_dense.first().map_or(1.0, |x| x.1);
-        let cos_bg = raw_dense.last().map_or(self.cfg.cosine_floor, |x| x.1.max(self.cfg.cosine_floor));
-        let span = (cos_top - cos_bg).max(0.05);
+        let desc_cos: Vec<f64> = raw_dense.iter().map(|x| x.1).collect();
+        let dstats = compute_dense_stats(&desc_cos, self.cfg.cosine_floor);
         let contrastive = |cos: f64| -> f64 {
-            if !cos.is_finite() { 0.0 } else { ((cos.min(1.0) - cos_bg) / span).clamp(0.0, 1.0) }
+            dstats.activate(cos, self.cfg.min_dense_margin, self.cfg.min_dense_z)
         };
 
         let mut base_map: HashMap<u64, (f64, f64)> = HashMap::with_capacity(128);
@@ -1248,7 +1339,7 @@ impl Engram {
             };
             let l = *bm25.get(&id).unwrap_or(&0.0);
             let g = *graph_act.get(&id).unwrap_or(&0.0);
-            let rel = (self.cfg.w_dense * d + self.cfg.w_lexical * l + self.cfg.w_graph * g).clamp(0.0, 1.0);
+            let rel = hybrid_relevance(self.cfg.w_dense, self.cfg.w_lexical, self.cfg.w_graph, d, l, g);
             let ns_w = if namespace.is_empty() || t.namespace == namespace || t.namespace == "global" {
                 1.0
             } else {

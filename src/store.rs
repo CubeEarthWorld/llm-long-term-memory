@@ -13,8 +13,9 @@
 use crate::dream::{DreamDecision, DreamRequest};
 use crate::engine::{
     Config, ConsolidationReport, DefaultPolicy, EncodingMode, Engram, MemoryKind, MemoryPolicy,
-    ObserveOutcome, Perspective, Recall, Recalled, Stats, Trace, clean_text, hash_ns_text,
-    log_strength, normalize_ns, retrievability_finite, select_mmr_pack,
+    ObserveOutcome, Perspective, Recall, Recalled, Stats, Trace, clean_text, compute_dense_stats,
+    hash_ns_text, hybrid_relevance, log_strength, normalize_ns, retrievability_finite,
+    select_mmr_pack,
 };
 use crate::index::{FlatCsrIndex, HybridIndex, extract_entities, fnv1a_64};
 use crate::quant::{MAX_VEC_DIM, QuantVec, choose_head_dim, dot_i8_i32, find_min, norm_i8};
@@ -877,11 +878,10 @@ impl EngramStore {
             return Ok(Recall::default());
         }
 
-        let cos_top = raw_dense.first().map_or(1.0, |x| x.1);
-        let cos_bg = raw_dense.last().map_or(self.cfg.cosine_floor, |x| x.1.max(self.cfg.cosine_floor));
-        let span = (cos_top - cos_bg).max(0.05);
+        let desc_cos: Vec<f64> = raw_dense.iter().map(|x| x.1).collect();
+        let dstats = compute_dense_stats(&desc_cos, self.cfg.cosine_floor);
         let contrastive = |cos: f64| -> f64 {
-            if !cos.is_finite() { 0.0 } else { ((cos.min(1.0) - cos_bg) / span).clamp(0.0, 1.0) }
+            dstats.activate(cos, self.cfg.min_dense_margin, self.cfg.min_dense_z)
         };
 
         let mut base_map: HashMap<u64, (f64, f64)> = HashMap::with_capacity(128);
@@ -970,7 +970,7 @@ impl EngramStore {
             };
             let l = *bm25_by_id.get(&id).unwrap_or(&0.0);
             let g = *graph_act.get(&id).unwrap_or(&0.0);
-            let rel = (self.cfg.w_dense * d + self.cfg.w_lexical * l + self.cfg.w_graph * g).clamp(0.0, 1.0);
+            let rel = hybrid_relevance(self.cfg.w_dense, self.cfg.w_lexical, self.cfg.w_graph, d, l, g);
             let ns_w = if namespace.is_empty() || ns_h == ns_hash_q || ns_h == global_hash {
                 1.0
             } else {

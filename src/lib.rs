@@ -22,10 +22,11 @@ pub mod time;
 
 pub use dream::{DREAM_SYSTEM_PROMPT, DreamAction, DreamDecision, DreamMember, DreamRequest};
 pub use engine::{
-    Config, ConsolidationReport, DAY, DEFAULT_THOUGHT_CAP, DefaultPolicy, EncodingMode, Engram,
-    MemoryKind, MemoryPolicy, ObserveOutcome, Perspective, Recall, Recalled, Stats, Trace, YEAR,
-    can_supersede, clean_text, default_is_update, default_salience, epistemic_rank, hash_ns_text,
-    log_strength, normalize_ns, retrievability_finite,
+    Config, ConsolidationReport, DAY, DEFAULT_THOUGHT_CAP, DefaultPolicy, DenseStats, EncodingMode,
+    Engram, MemoryKind, MemoryPolicy, ObserveOutcome, Perspective, Recall, Recalled, Stats, Trace,
+    YEAR, can_supersede, clean_text, compute_dense_stats, default_is_update, default_salience,
+    epistemic_rank, hash_ns_text, hybrid_relevance, log_strength, normalize_ns,
+    retrievability_finite,
 };
 pub use index::{FlatCsrIndex, HybridIndex, extract_entities, fnv1a_64, tokenize_hashes};
 pub use quant::{FlatInt8Slab, MAX_VEC_DIM, QuantVec, choose_head_dim, dot_i8_i32, norm_i8};

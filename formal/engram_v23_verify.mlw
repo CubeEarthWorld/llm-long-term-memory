@@ -190,3 +190,37 @@ module ConsolidationUndoIdentity
       let after_undo = after_replace - gists + absorbed in
       after_undo = total
 end
+
+module AntiIntrusionSnrGate
+  use real.Real
+
+  function snr_dense (c eff_bg sigma_bg min_margin min_z: real) : real =
+    if c <= eff_bg then 0.0
+    else if c < 0.85 /\ (c - eff_bg < min_margin \/ (c - eff_bg) / sigma_bg < min_z) then 0.0
+    else (c - eff_bg) / (1.0 - eff_bg)
+
+  (* Background-cone noise (small margin or low z-score, c < 0.85) always activates to exact 0.0 *)
+  goal noise_band_zero_intrusion:
+    forall c eff_bg sigma_bg min_margin min_z: real.
+      0.0 <= eff_bg < 0.85 ->
+      sigma_bg > 0.0 ->
+      min_margin > 0.0 ->
+      min_z > 0.0 ->
+      c < 0.85 ->
+      (c - eff_bg < min_margin \/ (c - eff_bg) / sigma_bg < min_z) ->
+      snr_dense c eff_bg sigma_bg min_margin min_z = 0.0
+
+  (* Saturating BM25 `raw / (raw + k)` is strictly bounded in [0, 1) and monotone *)
+  goal bm25_saturation_bounded_and_monotone:
+    forall r1 r2 k: real.
+      k > 0.0 ->
+      0.0 <= r1 <= r2 ->
+      0.0 <= r1 / (r1 + k) <= r2 / (r2 + k) < 1.0
+
+  (* Zero-signal small talk (d = 0, l < 0.50 with cov-damped l <= 0.20, g = 0) never exceeds min_score = 0.22 *)
+  goal small_talk_silence_guarantee:
+    forall wl l: real.
+      0.0 <= wl <= 0.35 ->
+      0.0 <= l <= 0.45 ->
+      wl * l < 0.22
+end
