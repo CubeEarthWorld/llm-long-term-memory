@@ -1,6 +1,6 @@
 [package]
 name = "llm-one-memory"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 description = "LLM One Memory: formally verified, O(1) cold-open, dual-process Int8 hybrid memory engine for LLMs."

@@ -1,7 +1,7 @@
 use llm_one_memory::{
-    Config, DAY, DreamDecision, MemoryKind, MemoryPolicy, MemoryStore, ObserveOutcome,
-    Perspective, QuantVec, YEAR, fmt_local, normalize_entities, retrievability_finite,
-    tokenize_hashes,
+    Config, DAY, DreamDecision, FlatCsrIndex, MemoryKind, MemoryPolicy, MemoryStore,
+    ObserveOutcome, Perspective, QuantVec, YEAR, clean_text, fmt_local, normalize_entities,
+    parse_utc_offset_secs, quant::find_min, retrievability_finite, tokenize_hashes,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -336,4 +336,105 @@ fn language_agnostic_tokenization_and_observation() {
     assert_eq!(store.stats("").unwrap().records, 4);
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wal_epoch_ignores_stale_wal_after_compaction_crash() {
+    let (dir, path) = temp_store_path("wal_epoch");
+    let wal_path = dir.join("memory.lom.wal");
+    let v1 = synth_vec(1, 32);
+    let v2 = synth_vec(2, 32);
+    let v3 = synth_vec(3, 32);
+
+    let mut store = MemoryStore::open(&path, Config::default()).unwrap();
+    let id1 = match store.remember_explicit("Epoch zero fact", MemoryKind::Invariant, 1.0, &[], &v1, 100.0).unwrap() {
+        ObserveOutcome::Encoded { id, .. } => id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(id1, 1);
+
+    // Simulate a crash right between snapshot rename and WAL removal:
+    // save the epoch-0 WAL bytes before compact(), then restore them after compact().
+    let stale_wal = std::fs::read(&wal_path).unwrap();
+    assert_eq!(&stale_wal[..4], b"LMW2");
+    store.compact(110.0).unwrap();
+    assert!(!wal_path.exists());
+    // Also remove id1 in epoch 1, compact again, and restore the stale epoch-0 WAL that had id1.
+    store.forget(id1).unwrap();
+    store.compact(120.0).unwrap();
+    drop(store);
+
+    std::fs::write(&wal_path, &stale_wal).unwrap();
+    let mut reopened = MemoryStore::open(&path, Config::default()).unwrap();
+    assert_eq!(reopened.stats("").unwrap().records, 0, "stale epoch-0 WAL must be ignored");
+
+    // New writes must overwrite the stale WAL with the current epoch and replay cleanly.
+    reopened.remember_explicit("Epoch two fact", MemoryKind::Semantic, 1.0, &[], &v2, 200.0).unwrap();
+    reopened.remember_explicit("Epoch two second", MemoryKind::Semantic, 1.0, &[], &v3, 201.0).unwrap();
+    drop(reopened);
+
+    let mut reopened2 = MemoryStore::open(&path, Config::default()).unwrap();
+    assert_eq!(reopened2.stats("").unwrap().records, 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn quant_and_find_min_edge_cases() {
+    assert_eq!(find_min(&[]), (0, 0.0));
+    assert_eq!(find_min(&[(10, 0.5), (20, -0.2), (30, 0.1)]), (1, -0.2));
+
+    let q_bad = QuantVec::from_f32(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0]);
+    assert_eq!(q_bad.data, vec![0, 0, 0, 0]);
+    assert_eq!(q_bad.dot(&q_bad), 0.0);
+    assert_eq!(QuantVec { scale: 1.0, data: vec![] }.dot(&q_bad), 0.0);
+}
+
+#[test]
+fn config_validation_and_json_roundtrip_edge_cases() {
+    let cfg = Config::companion();
+    let json = cfg.to_json().unwrap();
+    let round = Config::from_json(&json).unwrap();
+    assert_eq!(round.enabled_perspectives, cfg.enabled_perspectives);
+    assert_eq!(round.capacity, cfg.capacity);
+
+    assert!(Config::from_json("not json").is_err());
+    assert!(Config::from_json("[]").is_err());
+    assert!(Config::from_json("{\"capacity\": 1}").is_err());
+    assert!(Config::from_json("{\"capacity\": 10, \"implicit_cap\": 10}").is_err());
+    assert!(Config::from_json("{\"w_dense\": 0.9, \"w_lexical\": 0.9, \"w_graph\": 0.0}").is_err());
+    assert!(Config::from_json("{\"conflict_damp\": 0.6}").is_err());
+    assert!(Config::from_json("{\"enabled_perspectives\": [true, false]}").is_err());
+
+    let bad = Config { min_score: f64::NAN, ..Config::default() };
+    assert!(bad.validate().is_err());
+}
+
+#[test]
+fn flat_csr_rejects_corrupt_and_overflow_headers() {
+    let csr = FlatCsrIndex::build([("hello world", &["Rust".to_owned()][..])]);
+    let mut bytes = Vec::new();
+    csr.write_to(&mut bytes).unwrap();
+    assert!(FlatCsrIndex::read_from(&mut bytes.as_slice()).is_ok());
+
+    // Truncated header
+    assert!(FlatCsrIndex::read_from(&mut &bytes[..10]).is_err());
+
+    // Excessive doc_count exceeding safety bounds
+    let mut bad_count = bytes.clone();
+    bad_count[0..4].copy_from_slice(&20_000_000u32.to_le_bytes());
+    assert!(FlatCsrIndex::read_from(&mut bad_count.as_slice()).is_err());
+}
+
+#[test]
+fn clean_text_and_time_offset_edge_cases() {
+    assert_eq!(clean_text("  hello   \n\t world  ", 100), "hello world");
+    assert_eq!(clean_text("あいうえお", 3), "あいう");
+    assert_eq!(clean_text("   ", 10), "");
+
+    assert_eq!(parse_utc_offset_secs("UTC"), 0);
+    assert_eq!(parse_utc_offset_secs("Asia/Tokyo;+09:00"), 9 * 3600);
+    assert_eq!(parse_utc_offset_secs("-0530"), -(5 * 3600 + 30 * 60));
+    assert_eq!(parse_utc_offset_secs("+25:00"), 0);
+    assert_eq!(parse_utc_offset_secs("invalid"), 0);
+    assert!(fmt_local(-62_200_000_000, "UTC").starts_with('-'));
 }

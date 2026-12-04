@@ -384,6 +384,18 @@ impl Config {
         Ok(cfg)
     }
 
+    /// Clamps stability into `[1.0, cap]`, respecting the lower cap for `Thought` / `Affect`.
+    #[inline]
+    pub(crate) fn clamp_stability(&self, s: f64, p: Perspective) -> f64 {
+        let s = if s.is_finite() { s } else { 1.0 };
+        let cap = if matches!(p, Perspective::Thought | Perspective::Affect) {
+            self.thought_affect_max_stability.min(self.max_stability)
+        } else {
+            self.max_stability
+        };
+        s.clamp(1.0, cap)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.capacity < 2 {
             return Err("capacity must be >= 2".into());
@@ -693,13 +705,7 @@ impl OneMemory {
 
     #[inline]
     pub(crate) fn clamp_stability(&self, s: f64, p: Perspective) -> f64 {
-        let s = if s.is_finite() { s } else { 1.0 };
-        let cap = if matches!(p, Perspective::Thought | Perspective::Affect) {
-            self.cfg.thought_affect_max_stability.min(self.cfg.max_stability)
-        } else {
-            self.cfg.max_stability
-        };
-        s.clamp(1.0, cap)
+        self.cfg.clamp_stability(s, p)
     }
 
     pub(crate) fn insert_trace(&mut self, t: Trace, qvec: &QuantVec) {

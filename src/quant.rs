@@ -240,6 +240,9 @@ impl FlatInt8Slab {
 
 #[inline]
 pub fn find_min(buf: &[(u64, f32)]) -> (usize, f32) {
+    if buf.is_empty() {
+        return (0, 0.0);
+    }
     let mut mi = 0;
     let mut mv = buf[0].1;
     for (j, &(_, v)) in buf.iter().enumerate().skip(1) {

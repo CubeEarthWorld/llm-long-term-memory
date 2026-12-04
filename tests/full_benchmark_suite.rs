@@ -675,8 +675,7 @@ fn bench_one_memory() -> SuiteReport {
     q768[1] = 0.6;
     let (dir5, path5) = temp_store_path("s5");
     {
-        let mut cfg5 = Config::default();
-        cfg5.wal_compact_threshold = 20_000;
+        let cfg5 = Config { wal_compact_threshold: 20_000, ..Default::default() };
         let mut st = MemoryStore::open(&path5, cfg5).unwrap();
         for i in 0..10_000usize {
             let mut v = vec![0.0f32; dim768];
@@ -834,8 +833,7 @@ fn run_suite2_one_memory(cone: f32) -> (f64, f64, f64, f64) {
 
     let (dir, path) = temp_store_path(&format!("s2_{}", (cone * 100.0) as u32));
     {
-        let mut cfg = Config::default();
-        cfg.wal_compact_threshold = 500;
+        let cfg = Config { wal_compact_threshold: 500, ..Default::default() };
         let mut st = MemoryStore::open(&path, cfg).unwrap();
         for rep in 0..8 {
             for (i, &(topic, txt)) in bank.iter().enumerate() {

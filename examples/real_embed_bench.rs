@@ -131,8 +131,7 @@ fn http_post_json(host: &str, path: &str, body: &str) -> Result<String, String> 
 
 fn decode_chunked(mut s: &str) -> Result<String, String> {
     let mut out = String::new();
-    loop {
-        let Some((len_hex, rest)) = s.split_once("\r\n") else { break };
+    while let Some((len_hex, rest)) = s.split_once("\r\n") {
         let len = usize::from_str_radix(len_hex.trim(), 16).map_err(|e| e.to_string())?;
         if len == 0 {
             break;
@@ -390,7 +389,8 @@ fn run_custom_suites(client: &mut OllamaClient) -> Result<(), String> {
     );
 
     // Helper for Suite A evaluation
-    let eval_suite_a = |name: &str, mut search_fn: Box<dyn FnMut(&str, &[f32]) -> Vec<String>>, client: &mut OllamaClient| -> Result<(f64, f64, f64, f64), String> {
+    type SearchFn<'a> = Box<dyn FnMut(&str, &[f32]) -> Vec<String> + 'a>;
+    let eval_suite_a = |name: &str, mut search_fn: SearchFn<'_>, client: &mut OllamaClient| -> Result<(f64, f64, f64, f64), String> {
         let mut intr = 0usize;
         for &q in &unrelated {
             let qv = client.embed(q)?;
@@ -497,10 +497,7 @@ fn run_custom_suites(client: &mut OllamaClient) -> Result<(), String> {
 
     // 4. LLM One Memory (cap=25, spaced repetition keeps core alive 50y, abandoned decays!)
     let (dir2, path2) = temp_store_path("lt");
-    let mut cfg_lt = Config::default();
-    cfg_lt.capacity = 25;
-    cfg_lt.implicit_cap = 15;
-    cfg_lt.wal_compact_threshold = 20;
+    let cfg_lt = Config { capacity: 25, implicit_cap: 15, wal_compact_threshold: 20, ..Default::default() };
     let mut l_lt = MemoryStore::open_with_policy(&path2, cfg_lt, Box::new(UpdatePolicy))?;
     l_lt.remember_explicit(lt_core, MemoryKind::Invariant, 1.0, &[], &v_core, t0)?;
     l_lt.remember_explicit(lt_abandoned, MemoryKind::Invariant, 1.0, &[], &v_abandoned, t0)?;

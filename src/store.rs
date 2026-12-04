@@ -30,6 +30,7 @@ const SNAP_VER: u32 = 2;
 const HEADER_LEN: usize = 128;
 const PACKED_META_LEN: usize = 88;
 const WAL_MAGIC: &[u8; 4] = b"LMW1";
+const WAL_MAGIC_V2: &[u8; 4] = b"LMW2";
 const MAX_STR_BYTES: usize = 65_536;
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 
@@ -51,6 +52,7 @@ struct SnapHeader {
     dim: u32,
     head_dim: u32,
     tail_dim: u32,
+    epoch: u32,
     count: u64,
     next_id: u64,
     implicit_count: u64,
@@ -73,6 +75,7 @@ impl SnapHeader {
         b[8..12].copy_from_slice(&self.dim.to_le_bytes());
         b[12..16].copy_from_slice(&self.head_dim.to_le_bytes());
         b[16..20].copy_from_slice(&self.tail_dim.to_le_bytes());
+        b[20..24].copy_from_slice(&self.epoch.to_le_bytes());
         b[24..32].copy_from_slice(&self.count.to_le_bytes());
         b[32..40].copy_from_slice(&self.next_id.to_le_bytes());
         b[40..48].copy_from_slice(&self.implicit_count.to_le_bytes());
@@ -116,6 +119,7 @@ impl SnapHeader {
             dim,
             head_dim,
             tail_dim,
+            epoch: u32::from_le_bytes(b[20..24].try_into().unwrap()),
             count: u64::from_le_bytes(b[24..32].try_into().unwrap()),
             next_id: u64::from_le_bytes(b[32..40].try_into().unwrap()),
             implicit_count: u64::from_le_bytes(b[40..48].try_into().unwrap()),
@@ -328,8 +332,9 @@ impl MemoryStore {
         };
 
         let mut next_id = header.map_or(1, |h| h.next_id.max(1));
+        let snap_epoch = header.map_or(0, |h| h.epoch);
         let mut wal = WalOverlay::default();
-        replay_wal(&wal_path, &mut wal, &mut next_id)?;
+        replay_wal(&wal_path, snap_epoch, &mut wal, &mut next_id)?;
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -1357,6 +1362,7 @@ impl MemoryStore {
             dim: dim as u32,
             head_dim: head_dim as u32,
             tail_dim: tail_dim as u32,
+            epoch: self.header.map_or(1, |h| h.epoch.wrapping_add(1)),
             count: count as u64,
             next_id: eng.next_id,
             implicit_count,
@@ -1416,13 +1422,7 @@ impl MemoryStore {
 
     #[inline]
     fn clamp_s(&self, s: f64, p: Perspective) -> f64 {
-        let s = if s.is_finite() { s } else { 1.0 };
-        let cap = if matches!(p, Perspective::Thought | Perspective::Affect) {
-            self.cfg.thought_affect_max_stability.min(self.cfg.max_stability)
-        } else {
-            self.cfg.max_stability
-        };
-        s.clamp(1.0, cap)
+        self.cfg.clamp_stability(s, p)
     }
 
     fn ensure_hot(&mut self) -> Result<(), String> {
@@ -1758,15 +1758,24 @@ impl MemoryStore {
     }
 
     fn append_wal_frame(&mut self, op: u8, payload: &[u8]) -> Result<(), String> {
+        let snap_epoch = self.header.map_or(0, |h| h.epoch);
         if self.wal_file.is_none() {
-            let valid_magic = File::open(&self.wal_path)
+            let valid_wal = File::open(&self.wal_path)
                 .ok()
                 .and_then(|mut f| {
-                    let mut m = [0u8; 4];
-                    f.read_exact(&mut m).ok().map(|()| &m == WAL_MAGIC)
+                    let mut h = [0u8; 8];
+                    let n = f.read(&mut h).ok()?;
+                    if n >= 8 && &h[0..4] == WAL_MAGIC_V2 {
+                        let e = u32::from_le_bytes(h[4..8].try_into().unwrap());
+                        Some(e == snap_epoch)
+                    } else if n >= 4 && &h[0..4] == WAL_MAGIC {
+                        Some(snap_epoch == 0)
+                    } else {
+                        Some(false)
+                    }
                 })
                 .unwrap_or(false);
-            let f = if valid_magic {
+            let f = if valid_wal {
                 OpenOptions::new()
                     .append(true)
                     .open(&self.wal_path)
@@ -1778,7 +1787,8 @@ impl MemoryStore {
                     .truncate(true)
                     .open(&self.wal_path)
                     .map_err(|e| e.to_string())?;
-                f.write_all(WAL_MAGIC).map_err(|e| e.to_string())?;
+                f.write_all(WAL_MAGIC_V2).map_err(|e| e.to_string())?;
+                f.write_all(&snap_epoch.to_le_bytes()).map_err(|e| e.to_string())?;
                 f
             };
             self.wal_file = Some(f);
@@ -1839,16 +1849,26 @@ fn read_cold_trace(f: &mut File, hdr: &SnapHeader, m: &PackedMeta) -> Result<Tra
     })
 }
 
-fn replay_wal(wal_path: &Path, wal: &mut WalOverlay, next_id: &mut u64) -> Result<(), String> {
+fn replay_wal(wal_path: &Path, snap_epoch: u32, wal: &mut WalOverlay, next_id: &mut u64) -> Result<(), String> {
     let raw = match fs::read(wal_path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.to_string()),
     };
-    if raw.len() < 4 || &raw[0..4] != WAL_MAGIC {
+    let mut pos = if raw.len() >= 8 && &raw[0..4] == WAL_MAGIC_V2 {
+        let wal_epoch = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+        if wal_epoch != snap_epoch {
+            return Ok(()); // Stale WAL from a previous compacted epoch -> safe no-op
+        }
+        8usize
+    } else if raw.len() >= 4 && &raw[0..4] == WAL_MAGIC {
+        if snap_epoch != 0 {
+            return Ok(());
+        }
+        4usize
+    } else {
         return Ok(()); // Empty or uninitialized WAL -> safe no-op
-    }
-    let mut pos = 4usize;
+    };
     while pos + 8 <= raw.len() {
         let len = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
         let expected_crc = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().unwrap());

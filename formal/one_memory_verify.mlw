@@ -292,3 +292,20 @@ module AntiIntrusionSnrGate
       0.0 <= l <= 0.45 ->
       wl * l < 0.22
 end
+
+module WalEpochSafety
+  use int.Int
+
+  predicate should_replay (wal_epoch snap_epoch: int) =
+    wal_epoch = snap_epoch
+
+  goal stale_wal_ignored_after_compaction:
+    forall wal_epoch snap_epoch: int.
+      0 <= wal_epoch < snap_epoch ->
+      not (should_replay wal_epoch snap_epoch)
+
+  goal current_wal_replayed:
+    forall e: int.
+      0 <= e ->
+      should_replay e e
+end

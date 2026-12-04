@@ -571,73 +571,39 @@ fn read_u64(r: &mut impl Read) -> Result<u64, String> {
     Ok(u64::from_le_bytes(b))
 }
 
-#[cfg(target_endian = "little")]
-fn write_u16_slice(w: &mut impl Write, s: &[u16]) -> std::io::Result<()> {
-    let b = unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<u8>(), std::mem::size_of_val(s)) };
-    w.write_all(b)
-}
-#[cfg(not(target_endian = "little"))]
-fn write_u16_slice(w: &mut impl Write, s: &[u16]) -> std::io::Result<()> {
-    for &x in s { w.write_all(&x.to_le_bytes())?; }
-    Ok(())
-}
-#[cfg(target_endian = "little")]
-fn write_u32_slice(w: &mut impl Write, s: &[u32]) -> std::io::Result<()> {
-    let b = unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<u8>(), std::mem::size_of_val(s)) };
-    w.write_all(b)
-}
-#[cfg(not(target_endian = "little"))]
-fn write_u32_slice(w: &mut impl Write, s: &[u32]) -> std::io::Result<()> {
-    for &x in s { w.write_all(&x.to_le_bytes())?; }
-    Ok(())
-}
-#[cfg(target_endian = "little")]
-fn write_u64_slice(w: &mut impl Write, s: &[u64]) -> std::io::Result<()> {
-    let b = unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<u8>(), std::mem::size_of_val(s)) };
-    w.write_all(b)
-}
-#[cfg(not(target_endian = "little"))]
-fn write_u64_slice(w: &mut impl Write, s: &[u64]) -> std::io::Result<()> {
-    for &x in s { w.write_all(&x.to_le_bytes())?; }
-    Ok(())
+macro_rules! le_slice_io {
+    ($write_fn:ident, $read_fn:ident, $ty:ty, $bytes:expr) => {
+        #[cfg(target_endian = "little")]
+        fn $write_fn(w: &mut impl Write, s: &[$ty]) -> std::io::Result<()> {
+            let b = unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<u8>(), std::mem::size_of_val(s)) };
+            w.write_all(b)
+        }
+        #[cfg(not(target_endian = "little"))]
+        fn $write_fn(w: &mut impl Write, s: &[$ty]) -> std::io::Result<()> {
+            for &x in s { w.write_all(&x.to_le_bytes())?; }
+            Ok(())
+        }
+        #[cfg(target_endian = "little")]
+        fn $read_fn(r: &mut impl Read, n: usize) -> Result<Vec<$ty>, String> {
+            let mut v = vec![0 as $ty; n];
+            let byte_len = n.checked_mul($bytes).ok_or("CSR size overflow")?;
+            let b = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), byte_len) };
+            r.read_exact(b).map_err(|e| e.to_string())?;
+            Ok(v)
+        }
+        #[cfg(not(target_endian = "little"))]
+        fn $read_fn(r: &mut impl Read, n: usize) -> Result<Vec<$ty>, String> {
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                let mut b = [0u8; $bytes];
+                r.read_exact(&mut b).map_err(|e| e.to_string())?;
+                v.push(<$ty>::from_le_bytes(b));
+            }
+            Ok(v)
+        }
+    };
 }
 
-#[cfg(target_endian = "little")]
-fn read_u16_vec(r: &mut impl Read, n: usize) -> Result<Vec<u16>, String> {
-    let mut v = vec![0u16; n];
-    let b = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), n * 2) };
-    r.read_exact(b).map_err(|e| e.to_string())?;
-    Ok(v)
-}
-#[cfg(not(target_endian = "little"))]
-fn read_u16_vec(r: &mut impl Read, n: usize) -> Result<Vec<u16>, String> {
-    let mut v = Vec::with_capacity(n);
-    for _ in 0..n { let mut b = [0u8; 2]; r.read_exact(&mut b).map_err(|e| e.to_string())?; v.push(u16::from_le_bytes(b)); }
-    Ok(v)
-}
-#[cfg(target_endian = "little")]
-fn read_u32_vec(r: &mut impl Read, n: usize) -> Result<Vec<u32>, String> {
-    let mut v = vec![0u32; n];
-    let b = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), n * 4) };
-    r.read_exact(b).map_err(|e| e.to_string())?;
-    Ok(v)
-}
-#[cfg(not(target_endian = "little"))]
-fn read_u32_vec(r: &mut impl Read, n: usize) -> Result<Vec<u32>, String> {
-    let mut v = Vec::with_capacity(n);
-    for _ in 0..n { v.push(read_u32(r)?); }
-    Ok(v)
-}
-#[cfg(target_endian = "little")]
-fn read_u64_vec(r: &mut impl Read, n: usize) -> Result<Vec<u64>, String> {
-    let mut v = vec![0u64; n];
-    let b = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), n * 8) };
-    r.read_exact(b).map_err(|e| e.to_string())?;
-    Ok(v)
-}
-#[cfg(not(target_endian = "little"))]
-fn read_u64_vec(r: &mut impl Read, n: usize) -> Result<Vec<u64>, String> {
-    let mut v = Vec::with_capacity(n);
-    for _ in 0..n { v.push(read_u64(r)?); }
-    Ok(v)
-}
+le_slice_io!(write_u16_slice, read_u16_vec, u16, 2);
+le_slice_io!(write_u32_slice, read_u32_vec, u32, 4);
+le_slice_io!(write_u64_slice, read_u64_vec, u64, 8);
